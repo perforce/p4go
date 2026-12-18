@@ -1,7 +1,7 @@
                            Release Notes for
                        P4Go, P4 API for Golang
 
-                            Version 2026.1
+                            Version 2026.2
 
 Introduction
 
@@ -45,17 +45,17 @@ Compatibility Statements
 
     Server Compatibility
 
-      This release of P4Go supports the 2026.1 P4 Server.
+      This release of P4Go supports the 2026.2 P4 Server.
       Older releases might work but are not supported.
 
     API Compatibility
 
-      This release of P4Go supports the 2026.1 P4 C/C++ API
-      (2026.1/2951233). Older releases might work but are not supported.
+      This release of P4Go supports the 2026.2 P4 C/C++ API
+      (2026.2/3151160). Older releases might work but are not supported.
 
     Golang Compatibility
 
-      This release of P4Go supports the Go 1.26.x. 
+      This release of P4Go supports the Go 1.27.x. 
       Older releases might work but are not supported.
 
     OpenSSL Compatibility
@@ -65,7 +65,8 @@ Compatibility Statements
       been built against.
 
       Executables linked against the P4 C/C++ API libraries must also be linked against
-      real OpenSSL libraries: The latest OpenSSL version 3 is recommended
+      real OpenSSL libraries. The 2026.2 server requires OpenSSL 3.5.x.
+      It is recommended to use the latest available patch version.
 
     Platform Compatibility
 
@@ -75,10 +76,10 @@ Compatibility Statements
         Windows for Intel(x64)
             Server 2022, 2025
         Linux kernel 2.6+ for Intel(x86_64)
-            Ubuntu 22.04, 24.04
+            Ubuntu 22.04, 24.04, 26.04
             RockyLinux 9, 10
         Linux kernel 2.6+ for ARM(aarch64)
-            Ubuntu 22.04, 24.04
+            Ubuntu 22.04, 24.04, 26.04
             RockyLinux 9, 10
         MACOS ARM64
             12+
@@ -108,6 +109,54 @@ Compatibility Statements
       script APIs (P4Perl, P4Ruby, P4Go etc.) should ensure that a
       separate connection is used for each thread or that only one
       thread may use a shared connection at a time.
+
+--------------------------------------------------------------------------
+
+New functionalities in 2026.2 (2026.2/3187284) (2026/12/17)
+
+    #3160610 (Job #142147) * ** ***
+        Built P4Go with P4 C/C++ API 2026.2.
+        Updated the stored spec templates to match the 2026.2 P4 Server
+        specs: the group spec adds the MaxCost, CostThreshold and
+        MaxCommands fields, and the user spec AuthMethod field accepts idp.
+
+    #3160628 (Job #142118) * ** ***
+        Added SetRPCRetries to retry commands refused by the server's rate
+        limits, and SetAccessToken to log in with an access token.
+
+    #3165164 (Job #137998)
+        Added support for Go 1.27
+
+    #3166001 (Job #143073)
+        Added support for Ubuntu 26.04
+
+    (Job #142115)
+        Added support for macOS 26
+
+    #3166058 (Job #144013)
+        P4Go is now built and tested with the OpenSSL 3.5 P4 C/C++ API on
+        macOS and Windows, as OpenSSL 3.0 has reached end of life. On Linux,
+        P4Go continues to use the distribution's OpenSSL.
+
+Bugs fixed in 2026.2 (2026.2/3187284) (2026/12/17)
+
+    #3160599 (Job #143072)
+        RunLogin now answers the login prompt with the password set with
+        SetPassword or P4PASSWD, not a stored ticket, so logging in again works.
+
+    #3173195 (Job #145192)
+        Fixed a crash when Close() is called from a callback, such as a
+        keepalive, output handler or print writer, while a command runs.
+
+    #3173195 (Job #145192)
+        Fixed a print cancelled with SetBreak or RunContext leaving its
+        file buffer registered, which could crash a later Close() or pass
+        leftover bytes to the next print.
+
+    #3173195 (Job #145192)
+        FormatSpec and RunSave now save a string given for a list field as
+        a one-item list instead of dropping it, and reject a list given for
+        a text field.
 
 --------------------------------------------------------------------------
 

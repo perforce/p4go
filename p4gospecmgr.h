@@ -56,6 +56,8 @@ class P4GoSpecMgr
     // Check that a type of spec is known.
     int HaveSpecDef( const char* type );
 
+    int ListFields( const char* type, StrBuf& out );
+
     //
     // Parse routine: converts strings into Go spec
     //

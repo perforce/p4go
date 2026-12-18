@@ -33,9 +33,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -259,6 +261,9 @@ type P4 struct {
 	ssohandle       *C.P4GoSSOHandler
 	resolvehandle   *C.P4GoResolveHandler
 	fbhandler       *C.P4GoFileSysBuffer
+	pendingPanic    *callbackPanic
+	closePending    bool
+	running         int
 }
 
 func New() *P4 {
@@ -274,19 +279,26 @@ func (p4 *P4) Close() {
 	if p4.handle == nil {
 		return
 	}
+	if p4.running > 0 || C.CommandRunning(p4.handle) != 0 {
+		p4.closePending = true
+		return
+	}
 	if p4.progresshandle != nil {
 		progress_pointer_map.Delete(p4.progresshandle)
+		clearCallbackOwner(unsafe.Pointer(p4.progresshandle))
 		C.FreeProgress(p4.progresshandle)
 		p4.progresshandle = nil
 	}
 	if p4.keepalivehandle != nil {
 		C.SetKeepAlive(p4.handle, nil)
 		keepalive_pointer_map.Delete(p4.keepalivehandle)
+		clearCallbackOwner(unsafe.Pointer(p4.keepalivehandle))
 		C.FreeKeepAlive(p4.keepalivehandle)
 		p4.keepalivehandle = nil
 	}
 	if p4.outputhandle != nil {
 		handler_pointer_map.Delete(p4.outputhandle)
+		clearCallbackOwner(unsafe.Pointer(p4.outputhandle))
 		C.FreeHandler(p4.outputhandle)
 		p4.outputhandle = nil
 	}
@@ -296,16 +308,19 @@ func (p4 *P4) Close() {
 		// both sides delete the same object.
 		C.SetSSOHandler(p4.handle, nil)
 		ssohandler_pointer_map.Delete(p4.ssohandle)
+		clearCallbackOwner(unsafe.Pointer(p4.ssohandle))
 		C.FreeSSOHandler(p4.ssohandle)
 		p4.ssohandle = nil
 	}
 	if p4.resolvehandle != nil {
 		resolvehandler_pointer_map.Delete(p4.resolvehandle)
+		clearCallbackOwner(unsafe.Pointer(p4.resolvehandle))
 		C.FreeResolveHandler(p4.resolvehandle)
 		p4.resolvehandle = nil
 	}
 	if p4.fbhandler != nil {
 		fb_pointer_map.Delete(p4.fbhandler)
+		clearCallbackOwner(unsafe.Pointer(p4.fbhandler))
 		C.FreeFileBuffer(p4.fbhandler)
 		p4.fbhandler = nil
 	}
@@ -319,8 +334,15 @@ func (p4 *P4) Identify() string {
 	return C.GoString(p)
 }
 
+func (p4 *P4) callC(f func(e *C.Error) interface{}) (interface{}, error) {
+	p4.running++
+	defer func() { p4.running-- }()
+	return handleCError(f)
+}
+
 func (p4 *P4) Connect() (bool, error) {
-	result, err := handleCError(func(e *C.Error) interface{} {
+	defer p4.afterCommand()
+	result, err := p4.callC(func(e *C.Error) interface{} {
 		return C.P4Connect(p4.handle, e) != 0
 	})
 	return result.(bool), err
@@ -330,11 +352,16 @@ func (p4 *P4) Connected() bool {
 	if p4.handle == nil {
 		return false
 	}
-	return C.P4Connected(p4.handle) != 0
+	defer p4.afterCommand()
+	result, _ := p4.callC(func(e *C.Error) interface{} {
+		return C.P4Connected(p4.handle) != 0
+	})
+	return result.(bool)
 }
 
 func (p4 *P4) Disconnect() (bool, error) {
-	result, err := handleCError(func(e *C.Error) interface{} {
+	defer p4.afterCommand()
+	result, err := p4.callC(func(e *C.Error) interface{} {
 		return C.P4Disconnect(p4.handle, e) != 0
 	})
 	return result.(bool), err
@@ -371,6 +398,17 @@ func (p4 *P4) RunContext(ctx context.Context, cmd string, args ...string) ([]P4R
 }
 
 func (p4 *P4) Run(cmd string, args ...string) ([]P4Result, error) {
+	if p4.handle == nil {
+		return nil, errors.New("P4#run - the P4 object is closed")
+	}
+	if strings.IndexByte(cmd, 0) >= 0 {
+		return nil, fmt.Errorf("P4#run - the command name contains a NUL byte")
+	}
+	for i, arg := range args {
+		if strings.IndexByte(arg, 0) >= 0 {
+			return nil, fmt.Errorf("P4#run - argument %d contains a NUL byte", i+1)
+		}
+	}
 	c_cmd := C.CString(cmd)
 
 	argc := len(args)
@@ -381,12 +419,16 @@ func (p4 *P4) Run(cmd string, args ...string) ([]P4Result, error) {
 		argv[i] = carg
 	}
 
-	_, run_err := handleCError(func(e *C.Error) interface{} {
+	_, run_err := p4.callC(func(e *C.Error) interface{} {
 		C.Run(p4.handle, c_cmd, C.int(argc), &argv[0], e)
 		return true
 	})
 
 	C.free(unsafe.Pointer(c_cmd))
+	defer p4.afterCommand()
+	if p4.pendingPanic != nil {
+		return nil, run_err
+	}
 
 	results := []P4Result{}
 	rcount := int(C.ResultCount(p4.handle))
@@ -659,10 +701,55 @@ func (p4 *P4) Password() string {
 	return C.GoString(C.GetPassword(p4.handle))
 }
 
+func (p4 *P4) password2() string {
+	if p4.handle == nil {
+		return ""
+	}
+	return C.GoString(C.GetPassword2(p4.handle))
+}
+
 func (p4 *P4) SetPassword(password string) {
 	c_password := C.CString(password)
 	C.SetPassword(p4.handle, c_password)
 	C.free(unsafe.Pointer(c_password))
+}
+
+func (p4 *P4) SetRPCRetries(n int) error {
+	if p4.handle == nil {
+		return errors.New("P4#rpc_retries - the P4 object is closed")
+	}
+	if n < 0 {
+		return errors.New("P4#rpc_retries - can't be negative")
+	}
+	if int64(n) > math.MaxInt32 {
+		return errors.New("P4#rpc_retries - can't be more than 2147483647")
+	}
+	if C.SetRPCRetries(p4.handle, C.int(n)) == 0 {
+		return errors.New("P4#rpc_retries - needs P4API 2026.2 or later")
+	}
+	return nil
+}
+
+func (p4 *P4) RPCRetries() int {
+	if p4.handle == nil {
+		return 0
+	}
+	return int(C.GetRPCRetries(p4.handle))
+}
+
+func (p4 *P4) SetAccessToken(token string) error {
+	if p4.handle == nil {
+		return errors.New("P4#access_token - the P4 object is closed")
+	}
+	if strings.IndexByte(token, 0) >= 0 {
+		return errors.New("P4#access_token - the token contains a NUL byte")
+	}
+	c_token := C.CString(token)
+	defer C.free(unsafe.Pointer(c_token))
+	if C.SetAccessToken(p4.handle, c_token) == 0 {
+		return errors.New("P4#access_token - needs P4API 2026.2 or later")
+	}
+	return nil
 }
 
 func (p4 *P4) Port() string {
@@ -768,6 +855,12 @@ func (p4 *P4) SetMaxLockTime(maxLockTime int) {
 func (p4 *P4) SetInput(input ...string) {
 	C.ResetInput(p4.handle)
 	for _, in := range input {
+		if strings.IndexByte(in, 0) >= 0 {
+			c_bytes := C.CBytes([]byte(in))
+			C.AppendInputBytes(p4.handle, (*C.char)(c_bytes), C.uint(len(in)))
+			C.free(c_bytes)
+			continue
+		}
 		c_in := C.CString(in)
 		C.AppendInput(p4.handle, c_in)
 		C.free(unsafe.Pointer(c_in))
@@ -933,6 +1026,83 @@ func splitNumberedKey(key string) (string, int) {
 	return baseKey, index
 }
 
+func (p4 *P4) specListFields(spec string) map[string]bool {
+	c_spec := C.CString(spec)
+	defer C.free(unsafe.Pointer(c_spec))
+	r := C.SpecListFields(p4.handle, c_spec)
+	if r == nil {
+		return nil
+	}
+	defer C.free(unsafe.Pointer(r))
+	fields := map[string]bool{}
+	for _, line := range strings.Split(C.GoString(r), "\n") {
+		if name, list, ok := strings.Cut(line, "\t"); ok {
+			fields[name] = list == "1"
+		}
+	}
+	return fields
+}
+
+func numberedKey(key string, fields map[string]bool) (string, int, bool) {
+	base, index := splitNumberedKey(key)
+	if index < 0 {
+		return "", -1, false
+	}
+	if fields == nil {
+		return base, index, true
+	}
+	if _, isField := fields[key]; isField {
+		return "", -1, false
+	}
+	if !fields[base] || key != base+strconv.Itoa(index) {
+		return "", -1, false
+	}
+	return base, index, true
+}
+
+func checkSpecValues(spec string, dict Dictionary, fields map[string]bool) error {
+	numbered := map[string][]int{}
+	for k, v := range dict {
+		if base, index, ok := numberedKey(k, fields); ok {
+			str, isStr := v.(string)
+			if !isStr {
+				return fmt.Errorf("P4#format_spec - %s field %q: value of type %T, expected string", spec, k, v)
+			}
+			if strings.IndexByte(str, 0) >= 0 {
+				return fmt.Errorf("P4#format_spec - %s field %q contains a NUL byte", spec, k)
+			}
+			numbered[base] = append(numbered[base], index)
+			continue
+		}
+		switch val := v.(type) {
+		case string:
+			if strings.IndexByte(val, 0) >= 0 {
+				return fmt.Errorf("P4#format_spec - %s field %q contains a NUL byte", spec, k)
+			}
+		case []string:
+			if isList, known := fields[k]; known && !isList {
+				return fmt.Errorf("P4#format_spec - %s field %q: value of type []string, expected string", spec, k)
+			}
+			for _, item := range val {
+				if strings.IndexByte(item, 0) >= 0 {
+					return fmt.Errorf("P4#format_spec - %s field %q contains a NUL byte", spec, k)
+				}
+			}
+		default:
+			return fmt.Errorf("P4#format_spec - %s field %q: value of type %T, expected string or []string", spec, k, v)
+		}
+	}
+	for base, indexes := range numbered {
+		sort.Ints(indexes)
+		for i, index := range indexes {
+			if index != i {
+				return fmt.Errorf("P4#format_spec - %s field %s%d is missing", spec, base, i)
+			}
+		}
+	}
+	return nil
+}
+
 // setArrayInStrDict sets an array of values in a StrDict with proper P4 API format
 // It sets the base key to empty string (required by P4GoSpecData::GetLine)
 // and then sets each element with [index] notation
@@ -956,6 +1126,10 @@ func setArrayInStrDict(d *C.StrDict, baseKey string, values []string) {
 }
 
 func (p4 *P4) FormatSpec(spec string, dict Dictionary) (string, error) {
+	fields := p4.specListFields(spec)
+	if err := checkSpecValues(spec, dict, fields); err != nil {
+		return "", err
+	}
 
 	d := C.NewStrDict()
 
@@ -964,8 +1138,7 @@ func (p4 *P4) FormatSpec(spec string, dict Dictionary) (string, error) {
 	numberedBaseKeys := make(map[string]bool)
 
 	for k := range dict {
-		baseKey, index := splitNumberedKey(k)
-		if index >= 0 {
+		if baseKey, _, ok := numberedKey(k, fields); ok {
 			numberedBaseKeys[baseKey] = true
 		}
 	}
@@ -975,8 +1148,7 @@ func (p4 *P4) FormatSpec(spec string, dict Dictionary) (string, error) {
 
 	for k, v := range dict {
 		// Check if this is a numbered key
-		_, index := splitNumberedKey(k)
-		if index >= 0 {
+		if _, _, ok := numberedKey(k, fields); ok {
 			// This is a numbered key (e.g., "View0")
 			// Skip it for now - we'll process all numbered keys together below
 			processedKeys[k] = true
@@ -995,6 +1167,11 @@ func (p4 *P4) FormatSpec(spec string, dict Dictionary) (string, error) {
 
 		switch val := v.(type) {
 		case string:
+			if fields[k] {
+				setArrayInStrDict(d, k, []string{val})
+				processedKeys[k] = true
+				break
+			}
 			// Handle scalar string values
 			c_v := C.CString(val)
 			C.StrDictSetKeyPair(d, c_k, c_v)
@@ -1051,22 +1228,24 @@ func (p4 *P4) FormatSpec(spec string, dict Dictionary) (string, error) {
 }
 
 func (p4 *P4) ServerLevel() (int, error) {
-	result, err := handleCError(func(e *C.Error) interface{} {
+	defer p4.afterCommand()
+	result, err := p4.callC(func(e *C.Error) interface{} {
 		return int(C.P4ServerLevel(p4.handle, e))
 	})
 	return result.(int), err
 }
 
 func (p4 *P4) ServerUnicode() (bool, error) {
-	result, err := handleCError(func(e *C.Error) interface{} {
+	defer p4.afterCommand()
+	result, err := p4.callC(func(e *C.Error) interface{} {
 		return C.P4ServerUnicode(p4.handle, e) != 0
 	})
 	return result.(bool), err
 }
 
 func (p4 *P4) ServerCaseSensitive() (bool, error) {
-
-	result, err := handleCError(func(e *C.Error) interface{} {
+	defer p4.afterCommand()
+	result, err := p4.callC(func(e *C.Error) interface{} {
 		return C.P4ServerCaseSensitive(p4.handle, e) != 0
 	})
 	return result.(bool), err
@@ -1132,10 +1311,14 @@ func (p4 *P4) RunSubmit(args ...interface{}) ([]Dictionary, error) {
 		switch v := arg.(type) {
 		case Dictionary:
 			specDict = v
+		case map[string]interface{}:
+			specDict = Dictionary(v)
 		case string:
 			finalArgs = append(finalArgs, v)
-		case int:
-			finalArgs = append(finalArgs, strconv.Itoa(v))
+		case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+			finalArgs = append(finalArgs, fmt.Sprintf("%d", v))
+		default:
+			return nil, fmt.Errorf("P4#run - unsupported argument of type %T", arg)
 		}
 	}
 
@@ -1176,10 +1359,14 @@ func (p4 *P4) RunShelve(args ...interface{}) ([]Dictionary, error) {
 		switch v := arg.(type) {
 		case Dictionary:
 			specDict = v
+		case map[string]interface{}:
+			specDict = Dictionary(v)
 		case string:
 			finalArgs = append(finalArgs, v)
-		case int:
-			finalArgs = append(finalArgs, strconv.Itoa(v))
+		case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+			finalArgs = append(finalArgs, fmt.Sprintf("%d", v))
+		default:
+			return nil, fmt.Errorf("P4#run - unsupported argument of type %T", arg)
 		}
 	}
 
@@ -1280,17 +1467,26 @@ func (p4 *P4) SpecIterator(spec string, args ...string) ([]Dictionary, error) {
 			return nil, errors.Join(run_err, fmt.Errorf("No such spec: %s", spec))
 		}
 		specDict := spec.(Dictionary)
-		if k == "" {
-			res, _ := p4.Run(c, "-o")
-			results = append(results, (res[0]).(Dictionary))
-		} else {
-			if keyStr, ok := specDict[k].(string); ok {
-				res, _ := p4.Run(c, "-o", keyStr)
-				results = append(results, (res[0]).(Dictionary))
-			} else {
+		fetchArgs := []string{"-o"}
+		if k != "" {
+			keyStr, ok := specDict[k].(string)
+			if !ok {
 				return nil, errors.Join(run_err, fmt.Errorf("specDict[%s] is not a string", k))
 			}
+			fetchArgs = append(fetchArgs, keyStr)
 		}
+		res, err := p4.Run(c, fetchArgs...)
+		if err != nil {
+			return nil, errors.Join(run_err, err)
+		}
+		if len(res) == 0 {
+			return nil, errors.Join(run_err, fmt.Errorf("No such spec: %s %v", c, fetchArgs[1:]))
+		}
+		d, ok := res[0].(Dictionary)
+		if !ok {
+			return nil, errors.Join(run_err, fmt.Errorf("No such spec: %s %v", c, fetchArgs[1:]))
+		}
+		results = append(results, d)
 
 	}
 	return results, run_err
@@ -1324,7 +1520,11 @@ func (p4 *P4) RunPassword(old string, new string) (*P4Message, error) {
 }
 
 func (p4 *P4) RunLogin(args ...string) (Dictionary, error) {
-	p4.SetInput(p4.Password())
+	pw := p4.Password()
+	if pw2 := p4.password2(); pw2 != "" {
+		pw = pw2
+	}
+	p4.SetInput(pw)
 	raw, run_err := p4.Run("login", args...)
 
 	for _, r := range raw {
@@ -1579,12 +1779,14 @@ func (p4 *P4) SetProgress(progress P4Progress) {
 	p := C.GetProgress(p4.handle)
 	if p != nil {
 		progress_pointer_map.Delete(p)
+		clearCallbackOwner(unsafe.Pointer(p))
 		C.FreeProgress(p)
 	}
 	p4.progresshandle = nil
 	if progress != nil {
 		p4.progresshandle = C.NewProgress()
 		progress_pointer_map.Set(p4.progresshandle, &progress)
+		setCallbackOwner(unsafe.Pointer(p4.progresshandle), p4)
 		C.SetProgress(p4.handle, p4.progresshandle)
 	} else {
 		C.SetProgress(p4.handle, nil)
@@ -1622,6 +1824,9 @@ func (p4 *P4) breakState() *p4KeepAlive {
 }
 
 func (p4 *P4) applyBreak() {
+	if p4.handle == nil {
+		return
+	}
 	k := p4.keepalive
 	if k.user == nil && k.ctx == nil {
 		if p4.keepalivehandle != nil {
@@ -1632,12 +1837,78 @@ func (p4 *P4) applyBreak() {
 	if p4.keepalivehandle == nil {
 		p4.keepalivehandle = C.NewKeepAlive()
 		keepalive_pointer_map.Set(p4.keepalivehandle, k)
+		setCallbackOwner(unsafe.Pointer(p4.keepalivehandle), p4)
 	}
 	C.SetKeepAlive(p4.handle, p4.keepalivehandle)
 }
 
+type callbackPanic struct {
+	value interface{}
+}
+
+var callbackOwners sync.Map
+
+func setCallbackOwner(h unsafe.Pointer, p4 *P4) {
+	callbackOwners.Store(h, p4)
+}
+
+func clearCallbackOwner(h unsafe.Pointer) {
+	callbackOwners.Delete(h)
+}
+
+func callbackOwner(h unsafe.Pointer) *P4 {
+	if v, ok := callbackOwners.Load(h); ok {
+		return v.(*P4)
+	}
+	return nil
+}
+
+func (p4 *P4) callbackFailed() bool {
+	return p4 != nil && p4.pendingPanic != nil
+}
+
+func (p4 *P4) catchCallbackPanic(ret *C.int, onPanic C.int, e *C.Error) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	if p4 == nil {
+		panic(r)
+	}
+	p4.pendingPanic = &callbackPanic{value: r}
+	if ret != nil {
+		*ret = onPanic
+	}
+	if e != nil {
+		reportCError(e, errors.New("P4#run - a Go callback panicked"))
+	}
+	if p4.handle != nil {
+		C.AbortCommand(p4.handle)
+	}
+}
+
+func (p4 *P4) afterCommand() {
+	if p4.closePending {
+		p4.closePending = false
+		p4.Close()
+	}
+	p4.raisePendingPanic()
+}
+
+func (p4 *P4) raisePendingPanic() {
+	if p := p4.pendingPanic; p != nil {
+		p4.pendingPanic = nil
+		panic(p.value)
+	}
+}
+
 //export goCallKeepAliveIsAlive
-func goCallKeepAliveIsAlive(ctx unsafe.Pointer) C.int {
+func goCallKeepAliveIsAlive(ctx unsafe.Pointer) (ret C.int) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		return 0
+	}
+	defer owner.catchCallbackPanic(&ret, 0, nil)
 	keepAlive := keepalive_pointer_map.Get((*C.P4GoKeepAlive)(ctx))
 	if keepAlive != nil && !keepAlive.isAlive() {
 		return 0
@@ -1647,6 +1918,11 @@ func goCallKeepAliveIsAlive(ctx unsafe.Pointer) C.int {
 
 //export goCallProgressInitFunction
 func goCallProgressInitFunction(ctx unsafe.Pointer, t C.int) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		return
+	}
+	defer owner.catchCallbackPanic(nil, 0, nil)
 	progress := progress_pointer_map.Get((*C.P4GoProgress)(ctx))
 	if progress != nil {
 		(*progress).Init(int(t))
@@ -1655,6 +1931,11 @@ func goCallProgressInitFunction(ctx unsafe.Pointer, t C.int) {
 
 //export goCallProgressDescFunction
 func goCallProgressDescFunction(ctx unsafe.Pointer, d *C.char, u C.int) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		return
+	}
+	defer owner.catchCallbackPanic(nil, 0, nil)
 	progress := progress_pointer_map.Get((*C.P4GoProgress)(ctx))
 	if progress != nil {
 		(*progress).Description(C.GoString(d), int(u))
@@ -1664,6 +1945,11 @@ func goCallProgressDescFunction(ctx unsafe.Pointer, d *C.char, u C.int) {
 
 //export goCallProgressTotalFunction
 func goCallProgressTotalFunction(ctx unsafe.Pointer, t C.long) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		return
+	}
+	defer owner.catchCallbackPanic(nil, 0, nil)
 	progress := progress_pointer_map.Get((*C.P4GoProgress)(ctx))
 	if progress != nil {
 		(*progress).Total(int64(t))
@@ -1672,6 +1958,11 @@ func goCallProgressTotalFunction(ctx unsafe.Pointer, t C.long) {
 
 //export goCallProgressUpdateFunction
 func goCallProgressUpdateFunction(ctx unsafe.Pointer, p C.long) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		return
+	}
+	defer owner.catchCallbackPanic(nil, 0, nil)
 	progress := progress_pointer_map.Get((*C.P4GoProgress)(ctx))
 	if progress != nil {
 		(*progress).Update(int64(p))
@@ -1680,6 +1971,11 @@ func goCallProgressUpdateFunction(ctx unsafe.Pointer, p C.long) {
 
 //export goCallProgressDoneFunction
 func goCallProgressDoneFunction(ctx unsafe.Pointer, t C.int) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		return
+	}
+	defer owner.catchCallbackPanic(nil, 0, nil)
 	progress := progress_pointer_map.Get((*C.P4GoProgress)(ctx))
 	if progress != nil {
 		(*progress).Done(bool(int(t) != 0))
@@ -1719,12 +2015,14 @@ func (p4 *P4) SetHandler(handler P4OutputHandler) {
 	p := C.GetHandler(p4.handle)
 	if p != nil {
 		handler_pointer_map.Delete(p)
+		clearCallbackOwner(unsafe.Pointer(p))
 		C.FreeHandler(p)
 	}
 	p4.outputhandle = nil
 	if handler != nil {
 		p4.outputhandle = C.NewHandler()
 		handler_pointer_map.Set(p4.outputhandle, &handler)
+		setCallbackOwner(unsafe.Pointer(p4.outputhandle), p4)
 		C.SetHandler(p4.handle, p4.outputhandle)
 	} else {
 		C.SetHandler(p4.handle, nil)
@@ -1732,7 +2030,12 @@ func (p4 *P4) SetHandler(handler P4OutputHandler) {
 }
 
 //export goCallHandleBinaryFunction
-func goCallHandleBinaryFunction(ctx unsafe.Pointer, t *C.char, l C.int) C.int {
+func goCallHandleBinaryFunction(ctx unsafe.Pointer, t *C.char, l C.int) (ret C.int) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		return C.int(P4OUTPUTHANDLER_CANCEL)
+	}
+	defer owner.catchCallbackPanic(&ret, C.int(P4OUTPUTHANDLER_CANCEL), nil)
 	handler := handler_pointer_map.Get((*C.P4GoHandler)(ctx))
 	if handler != nil {
 		return C.int((*handler).HandleBinary(C.GoBytes(unsafe.Pointer(t), l)))
@@ -1741,7 +2044,12 @@ func goCallHandleBinaryFunction(ctx unsafe.Pointer, t *C.char, l C.int) C.int {
 }
 
 //export goCallHandleMessageFunction
-func goCallHandleMessageFunction(ctx unsafe.Pointer, e *C.Error) C.int {
+func goCallHandleMessageFunction(ctx unsafe.Pointer, e *C.Error) (ret C.int) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		return C.int(P4OUTPUTHANDLER_CANCEL)
+	}
+	defer owner.catchCallbackPanic(&ret, C.int(P4OUTPUTHANDLER_CANCEL), nil)
 	handler := handler_pointer_map.Get((*C.P4GoHandler)(ctx))
 	if handler != nil {
 		err := P4Message{}
@@ -1763,7 +2071,12 @@ func goCallHandleMessageFunction(ctx unsafe.Pointer, e *C.Error) C.int {
 }
 
 //export goCallHandleStatFunction
-func goCallHandleStatFunction(ctx unsafe.Pointer, t *C.StrDict) C.int {
+func goCallHandleStatFunction(ctx unsafe.Pointer, t *C.StrDict) (ret C.int) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		return C.int(P4OUTPUTHANDLER_CANCEL)
+	}
+	defer owner.catchCallbackPanic(&ret, C.int(P4OUTPUTHANDLER_CANCEL), nil)
 	handler := handler_pointer_map.Get((*C.P4GoHandler)(ctx))
 	if handler != nil {
 		dict := Dictionary{}
@@ -1779,7 +2092,12 @@ func goCallHandleStatFunction(ctx unsafe.Pointer, t *C.StrDict) C.int {
 }
 
 //export goCallHandleSpecFunction
-func goCallHandleSpecFunction(ctx unsafe.Pointer, t *C.P4GoSpecData) C.int {
+func goCallHandleSpecFunction(ctx unsafe.Pointer, t *C.P4GoSpecData) (ret C.int) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		return C.int(P4OUTPUTHANDLER_CANCEL)
+	}
+	defer owner.catchCallbackPanic(&ret, C.int(P4OUTPUTHANDLER_CANCEL), nil)
 	handler := handler_pointer_map.Get((*C.P4GoHandler)(ctx))
 	if handler != nil {
 		dict := Dictionary{}
@@ -1795,7 +2113,12 @@ func goCallHandleSpecFunction(ctx unsafe.Pointer, t *C.P4GoSpecData) C.int {
 }
 
 //export goCallHandleTextFunction
-func goCallHandleTextFunction(ctx unsafe.Pointer, t *C.char) C.int {
+func goCallHandleTextFunction(ctx unsafe.Pointer, t *C.char) (ret C.int) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		return C.int(P4OUTPUTHANDLER_CANCEL)
+	}
+	defer owner.catchCallbackPanic(&ret, C.int(P4OUTPUTHANDLER_CANCEL), nil)
 	handler := handler_pointer_map.Get((*C.P4GoHandler)(ctx))
 	if handler != nil {
 		return C.int((*handler).HandleText(C.GoString(t)))
@@ -1804,7 +2127,12 @@ func goCallHandleTextFunction(ctx unsafe.Pointer, t *C.char) C.int {
 }
 
 //export goCallHandleTrackFunction
-func goCallHandleTrackFunction(ctx unsafe.Pointer, t *C.char) C.int {
+func goCallHandleTrackFunction(ctx unsafe.Pointer, t *C.char) (ret C.int) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		return C.int(P4OUTPUTHANDLER_CANCEL)
+	}
+	defer owner.catchCallbackPanic(&ret, C.int(P4OUTPUTHANDLER_CANCEL), nil)
 	handler := handler_pointer_map.Get((*C.P4GoHandler)(ctx))
 	if handler != nil {
 		return C.int((*handler).HandleTrack(C.GoString(t)))
@@ -1846,12 +2174,14 @@ func (p4 *P4) SetSSOHandler(handler P4SSOHandler) {
 	p := C.GetSSOHandler(p4.handle)
 	if p != nil {
 		ssohandler_pointer_map.Delete(p)
+		clearCallbackOwner(unsafe.Pointer(p))
 		C.FreeSSOHandler(p)
 	}
 	p4.ssohandle = nil
 	if handler != nil {
 		p4.ssohandle = C.NewSSOHandler()
 		ssohandler_pointer_map.Set(p4.ssohandle, &handler)
+		setCallbackOwner(unsafe.Pointer(p4.ssohandle), p4)
 		C.SetSSOHandler(p4.handle, p4.ssohandle)
 	} else {
 		C.SetSSOHandler(p4.handle, nil)
@@ -1859,7 +2189,12 @@ func (p4 *P4) SetSSOHandler(handler P4SSOHandler) {
 }
 
 //export goCallSSOAuthorizeFunction
-func goCallSSOAuthorizeFunction(ctx unsafe.Pointer, d *C.StrDict, l C.int, r **C.char) C.int {
+func goCallSSOAuthorizeFunction(ctx unsafe.Pointer, d *C.StrDict, l C.int, r **C.char) (ret C.int) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		return C.int(P4SSO_EXIT)
+	}
+	defer owner.catchCallbackPanic(&ret, C.int(P4SSO_EXIT), nil)
 	ssohandler := ssohandler_pointer_map.Get((*C.P4GoSSOHandler)(ctx))
 	if ssohandler != nil {
 		dict := Dictionary{}
@@ -1896,12 +2231,14 @@ func (p4 *P4) SetResolveHandler(handler P4ResolveHandler) {
 	p := C.GetResolveHandler(p4.handle)
 	if p != nil {
 		resolvehandler_pointer_map.Delete(p)
+		clearCallbackOwner(unsafe.Pointer(p))
 		C.FreeResolveHandler(p)
 	}
 	p4.resolvehandle = nil
 	if handler != nil {
 		p4.resolvehandle = C.NewResolveHandler()
 		resolvehandler_pointer_map.Set(p4.resolvehandle, &handler)
+		setCallbackOwner(unsafe.Pointer(p4.resolvehandle), p4)
 		C.SetResolveHandler(p4.handle, p4.resolvehandle)
 	} else {
 		C.SetResolveHandler(p4.handle, nil)
@@ -1909,10 +2246,17 @@ func (p4 *P4) SetResolveHandler(handler P4ResolveHandler) {
 }
 
 //export goCallResolveFunction
-func goCallResolveFunction(ctx unsafe.Pointer, t *C.P4GoMergeData) C.int {
+func goCallResolveFunction(ctx unsafe.Pointer, t *C.P4GoMergeData) (ret C.int) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		return C.int(P4MD_QUIT)
+	}
+	defer owner.catchCallbackPanic(&ret, C.int(P4MD_QUIT), nil)
 	handler := resolvehandler_pointer_map.Get((*C.P4GoResolveHandler)(ctx))
 	if handler != nil {
-		return C.int((*handler).Resolve(P4MergeData{handle: t}))
+		ref := &mergeDataRef{handle: t}
+		defer ref.invalidate()
+		return C.int((*handler).Resolve(P4MergeData{ref: ref}))
 	}
 	return C.int(P4MD_QUIT)
 }
@@ -1986,10 +2330,9 @@ func JoinMap(m1 *P4Map, m2 *P4Map) *P4Map {
 	}
 	p := C.JoinMapApi(m1.handle, m2.handle)
 	ret := &P4Map{handle: p}
-	// Join builds a new MapApi, so carry the case sensitivity over when both
-	// inputs were explicitly set to the same mode.
-	if m1.caseSet && m2.caseSet && m1.caseSensitivity == m2.caseSensitivity {
-		ret.SetCaseSensitivity(m1.caseSensitivity)
+	if m1.caseSet {
+		ret.caseSensitivity = m1.caseSensitivity
+		ret.caseSet = true
 	}
 	return ret
 }
@@ -2128,58 +2471,115 @@ func (mapapi *P4Map) Type(i int) P4MapType {
 // P4ResolveData
 //
 
+type mergeDataRef struct {
+	handle *C.P4GoMergeData
+}
+
+func (r *mergeDataRef) invalidate() {
+	r.handle = nil
+}
+
 type P4MergeData struct {
-	handle      *C.P4GoMergeData
+	ref         *mergeDataRef
 	actionType  *P4Message
 	yourAction  *P4Message
 	theirAction *P4Message
 	mergeAction *P4Message
 }
 
+func (md *P4MergeData) h() *C.P4GoMergeData {
+	if md.ref == nil {
+		return nil
+	}
+	return md.ref.handle
+}
+
 func (md *P4MergeData) YourName() string {
-	return C.GoString(C.MergeDataGetYourName(md.handle))
+	h := md.h()
+	if h == nil {
+		return ""
+	}
+	return C.GoString(C.MergeDataGetYourName(h))
 }
 
 func (md *P4MergeData) TheirName() string {
-	return C.GoString(C.MergeDataGetTheirName(md.handle))
+	h := md.h()
+	if h == nil {
+		return ""
+	}
+	return C.GoString(C.MergeDataGetTheirName(h))
 }
 
 func (md *P4MergeData) BaseName() string {
-	return C.GoString(C.MergeDataGetBaseName(md.handle))
+	h := md.h()
+	if h == nil {
+		return ""
+	}
+	return C.GoString(C.MergeDataGetBaseName(h))
 }
 
 func (md *P4MergeData) YourPath() string {
-	return C.GoString(C.MergeDataGetYourPath(md.handle))
+	h := md.h()
+	if h == nil {
+		return ""
+	}
+	return C.GoString(C.MergeDataGetYourPath(h))
 }
 
 func (md *P4MergeData) TheirPath() string {
-	return C.GoString(C.MergeDataGetTheirPath(md.handle))
+	h := md.h()
+	if h == nil {
+		return ""
+	}
+	return C.GoString(C.MergeDataGetTheirPath(h))
 }
 
 func (md *P4MergeData) BasePath() string {
-	return C.GoString(C.MergeDataGetBasePath(md.handle))
+	h := md.h()
+	if h == nil {
+		return ""
+	}
+	return C.GoString(C.MergeDataGetBasePath(h))
 }
 
 func (md *P4MergeData) ResultPath() string {
-	return C.GoString(C.MergeDataGetResultPath(md.handle))
+	h := md.h()
+	if h == nil {
+		return ""
+	}
+	return C.GoString(C.MergeDataGetResultPath(h))
 }
 
 func (md *P4MergeData) MergeHint() P4MergeStatus {
-	return P4MergeStatus(int(C.MergeDataGetMergeHint(md.handle)))
+	h := md.h()
+	if h == nil {
+		return P4MD_SKIP
+	}
+	return P4MergeStatus(int(C.MergeDataGetMergeHint(h)))
 }
 
 func (md *P4MergeData) RunMerge() bool {
-	return int(C.MergeDataRunMergeTool(md.handle)) != 0
+	h := md.h()
+	if h == nil {
+		return false
+	}
+	return int(C.MergeDataRunMergeTool(h)) != 0
 }
 
 func (md *P4MergeData) IsActionResolve() bool {
-	return int(C.MergeDataGetActionResolveStatus(md.handle)) != 0
-
+	h := md.h()
+	if h == nil {
+		return false
+	}
+	return int(C.MergeDataGetActionResolveStatus(h)) != 0
 }
 
 func (md *P4MergeData) IsContentResolve() bool {
-	return int(C.MergeDataGetContentResolveStatus(md.handle)) != 0
-
+	h := md.h()
+	if h == nil {
+		return false
+	}
+	return int(C.MergeDataGetContentResolveStatus(h)) != 0
 }
 
 // ActionType reports the kind of action resolve P4API scheduled. It is
@@ -2190,7 +2590,11 @@ func (md *P4MergeData) ActionType() *P4Message {
 		return md.actionType
 	}
 
-	e := C.MergeDataGetType(md.handle)
+	h := md.h()
+	if h == nil {
+		return &P4Message{}
+	}
+	e := C.MergeDataGetType(h)
 	if e == nil {
 		return &P4Message{}
 	}
@@ -2222,7 +2626,11 @@ func (md *P4MergeData) MergeAction() *P4Message {
 		return md.mergeAction
 	}
 
-	e := C.MergeDataGetMergeAction(md.handle)
+	h := md.h()
+	if h == nil {
+		return &P4Message{}
+	}
+	e := C.MergeDataGetMergeAction(h)
 	if e == nil {
 		return &P4Message{}
 	}
@@ -2249,7 +2657,11 @@ func (md *P4MergeData) TheirAction() *P4Message {
 		return md.theirAction
 	}
 
-	e := C.MergeDataGetTheirAction(md.handle)
+	h := md.h()
+	if h == nil {
+		return &P4Message{}
+	}
+	e := C.MergeDataGetTheirAction(h)
 	if e == nil {
 		return &P4Message{}
 	}
@@ -2276,7 +2688,11 @@ func (md *P4MergeData) YourAction() *P4Message {
 		return md.yourAction
 	}
 
-	e := C.MergeDataGetYoursAction(md.handle)
+	h := md.h()
+	if h == nil {
+		return &P4Message{}
+	}
+	e := C.MergeDataGetYoursAction(h)
 	if e == nil {
 		return &P4Message{}
 	}
@@ -2297,7 +2713,11 @@ func (md *P4MergeData) YourAction() *P4Message {
 }
 
 func (md *P4MergeData) String() string {
-	return C.GoString(C.MergeDataGetString(md.handle))
+	h := md.h()
+	if h == nil {
+		return ""
+	}
+	return C.GoString(C.MergeDataGetString(h))
 }
 
 // P4DepotFile represents a file in the depot.
@@ -2467,15 +2887,20 @@ type P4FileBuffer interface {
 // FileSysBuffer is only consulted when a later command actually transfers a
 // file, never during the connection handshake.
 func (p4 *P4) SetFileBuffer(buffer P4FileBuffer) {
+	if p4.handle == nil {
+		return
+	}
 	p := C.GetFileBuffer(p4.handle)
 	if p != nil {
 		fb_pointer_map.Delete(p)
+		clearCallbackOwner(unsafe.Pointer(p))
 		C.FreeFileBuffer(p)
 	}
 	p4.fbhandler = nil
 	if buffer != nil {
 		p4.fbhandler = C.NewFileBuffer()
 		fb_pointer_map.Set(p4.fbhandler, &buffer)
+		setCallbackOwner(unsafe.Pointer(p4.fbhandler), p4)
 		C.SetFileBuffer(p4.handle, p4.fbhandler)
 	} else {
 		C.SetFileBuffer(p4.handle, nil)
@@ -2499,6 +2924,11 @@ func reportCError(e *C.Error, err error) {
 //
 //export goCallFbReleaseFunction
 func goCallFbReleaseFunction(ctx unsafe.Pointer) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		return
+	}
+	defer owner.catchCallbackPanic(nil, 0, nil)
 	handler := fb_pointer_map.Get((*C.P4GoFileSysBuffer)(ctx))
 	if handler != nil {
 		(*handler).Release()
@@ -2507,6 +2937,12 @@ func goCallFbReleaseFunction(ctx unsafe.Pointer) {
 
 //export goCallFbOpenFunction
 func goCallFbOpenFunction(ctx unsafe.Pointer, name *C.char, mode C.int, e *C.Error) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		reportCError(e, errors.New("P4#run - a Go callback panicked"))
+		return
+	}
+	defer owner.catchCallbackPanic(nil, 0, e)
 	handler := fb_pointer_map.Get((*C.P4GoFileSysBuffer)(ctx))
 	if handler == nil {
 		return
@@ -2518,6 +2954,12 @@ func goCallFbOpenFunction(ctx unsafe.Pointer, name *C.char, mode C.int, e *C.Err
 
 //export goCallFbWriteFunction
 func goCallFbWriteFunction(ctx unsafe.Pointer, buf *C.char, length C.int, e *C.Error) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		reportCError(e, errors.New("P4#run - a Go callback panicked"))
+		return
+	}
+	defer owner.catchCallbackPanic(nil, 0, e)
 	handler := fb_pointer_map.Get((*C.P4GoFileSysBuffer)(ctx))
 	if handler == nil {
 		return
@@ -2528,7 +2970,13 @@ func goCallFbWriteFunction(ctx unsafe.Pointer, buf *C.char, length C.int, e *C.E
 }
 
 //export goCallFbReadFunction
-func goCallFbReadFunction(ctx unsafe.Pointer, buf *C.char, length C.int, e *C.Error) C.int {
+func goCallFbReadFunction(ctx unsafe.Pointer, buf *C.char, length C.int, e *C.Error) (ret C.int) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		reportCError(e, errors.New("P4#run - a Go callback panicked"))
+		return 0
+	}
+	defer owner.catchCallbackPanic(&ret, 0, e)
 	handler := fb_pointer_map.Get((*C.P4GoFileSysBuffer)(ctx))
 	if handler == nil {
 		return 0
@@ -2543,6 +2991,12 @@ func goCallFbReadFunction(ctx unsafe.Pointer, buf *C.char, length C.int, e *C.Er
 
 //export goCallFbCloseFunction
 func goCallFbCloseFunction(ctx unsafe.Pointer, e *C.Error) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		reportCError(e, errors.New("P4#run - a Go callback panicked"))
+		return
+	}
+	defer owner.catchCallbackPanic(nil, 0, e)
 	handler := fb_pointer_map.Get((*C.P4GoFileSysBuffer)(ctx))
 	if handler == nil {
 		return
@@ -2554,6 +3008,12 @@ func goCallFbCloseFunction(ctx unsafe.Pointer, e *C.Error) {
 
 //export goCallFbSeekFunction
 func goCallFbSeekFunction(ctx unsafe.Pointer, offset C.longlong, e *C.Error) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		reportCError(e, errors.New("P4#run - a Go callback panicked"))
+		return
+	}
+	defer owner.catchCallbackPanic(nil, 0, e)
 	handler := fb_pointer_map.Get((*C.P4GoFileSysBuffer)(ctx))
 	if handler == nil {
 		return
@@ -2565,6 +3025,11 @@ func goCallFbSeekFunction(ctx unsafe.Pointer, offset C.longlong, e *C.Error) {
 
 //export goCallFbSizeHintFunction
 func goCallFbSizeHintFunction(ctx unsafe.Pointer, size C.longlong) {
+	owner := callbackOwner(ctx)
+	if owner.callbackFailed() {
+		return
+	}
+	defer owner.catchCallbackPanic(nil, 0, nil)
 	handler := fb_pointer_map.Get((*C.P4GoFileSysBuffer)(ctx))
 	if handler != nil {
 		(*handler).SizeHint(int64(size))

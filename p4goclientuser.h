@@ -26,6 +26,89 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 *******************************************************************************/
 
 class P4GoSpecMgr;
+
+template <typename C>
+class P4GoHasRPCRetries
+{
+    typedef char Yes;
+    typedef long No;
+    template <typename U, void ( U::* )( int )> struct Check;
+    template <typename U> static Yes Test( Check<U, &U::SetRPCRetries>* );
+    template <typename U> static No Test( ... );
+
+  public:
+    enum { value = sizeof( Test<C>( 0 ) ) == sizeof( Yes ) };
+};
+
+template <typename C>
+class P4GoHasAccessToken
+{
+    typedef char Yes;
+    typedef long No;
+    template <typename U, void ( U::* )( const StrPtr* )> struct Check;
+    template <typename U> static Yes Test( Check<U, &U::SetAccessToken>* );
+    template <typename U> static No Test( ... );
+
+  public:
+    enum { value = sizeof( Test<C>( 0 ) ) == sizeof( Yes ) };
+};
+
+template <typename M>
+class P4GoHasRateLimit
+{
+    typedef char Yes;
+    typedef long No;
+    template <typename U, ErrorId*> struct Check;
+    template <typename U> static Yes Test( Check<U, &U::RateLimit>* );
+    template <typename U> static No Test( ... );
+
+  public:
+    enum { value = sizeof( Test<M>( 0 ) ) == sizeof( Yes ) };
+};
+
+template <bool Supported>
+struct P4GoRPCRetries
+{
+    template <typename C> static bool Apply( C&, int ) { return false; }
+};
+
+template <>
+struct P4GoRPCRetries<true>
+{
+    template <typename C> static bool Apply( C& c, int n )
+    {
+        c.SetRPCRetries( n );
+        return true;
+    }
+};
+
+template <bool Supported>
+struct P4GoAccessToken
+{
+    template <typename C> static bool Apply( C&, const StrPtr* ) { return false; }
+};
+
+template <>
+struct P4GoAccessToken<true>
+{
+    template <typename C> static bool Apply( C& c, const StrPtr* t )
+    {
+        c.SetAccessToken( t );
+        return true;
+    }
+};
+
+template <bool Supported>
+struct P4GoRateLimit
+{
+    template <typename M> static const ErrorId* Id() { return 0; }
+};
+
+template <>
+struct P4GoRateLimit<true>
+{
+    template <typename M> static const ErrorId* Id() { return &M::RateLimit; }
+};
 class ClientProgress;
 
 typedef void ( *cbInit_t )( void*, int );
@@ -161,6 +244,28 @@ class P4GoFileSysBuffer : public FileSysBuffer {
 
 };
 
+class P4GoClientUser;
+
+class P4GoFileSysProxy : public FileSysBuffer {
+  public:
+    P4GoFileSysProxy( P4GoClientUser* owner, P4GoFileSysBuffer* target );
+    virtual void	Release();
+
+    virtual void	Open( StrPtr *path, FileOpenMode mode, Error *e );
+    virtual void	Write( const char *buf, int len, Error *e );
+    virtual int	Read( char *buf, int len, Error *e );
+    virtual void	Close( Error *e );
+
+    virtual void	Seek( offL_t offset, Error* e );
+    virtual void	SizeHint( offL_t size );
+
+    P4GoFileSysBuffer*	Detach();
+
+  private:
+    P4GoClientUser* owner;
+    P4GoFileSysBuffer* target;
+};
+
 class P4GoClientUser
   : public ClientUser
   , public KeepAlive
@@ -237,6 +342,12 @@ class P4GoClientUser
     void SetKeepAlive( P4GoKeepAlive* k ) { keepAlive = k; }
     P4GoKeepAlive* GetKeepAlive() { return keepAlive; }
 
+    void Abort() { alive = 0; }
+
+    void SetClientApi( ClientApi* c ) { clientApi = c; }
+    void StartRun( bool retries );
+    void EndRun();
+
     // SSO handler support
     void SetSSOHandler( P4GoSSOHandler* handler );
     P4GoSSOHandler* GetSSOHandler();
@@ -248,6 +359,8 @@ class P4GoClientUser
     // FileSysBuffer support
     void SetFileBuffer( P4GoFileSysBuffer* buffer );
     P4GoFileSysBuffer* GetFileBuffer() { return fileBuffer; }
+    void FileProxyReleased( P4GoFileSysProxy* proxy );
+    void DetachFileProxies( bool release = false );
 
     // override from KeepAlive
     virtual int IsAlive()
@@ -261,6 +374,9 @@ class P4GoClientUser
     void* MkMergeInfo( ClientMerge* m, StrPtr& hint );
     void* MkActionMergeInfo( ClientResolveA* m, StrPtr& hint );
     void ProcessMessage( Error* e );
+    void ReportMessage( Error* e );
+    void ClearHeldErrors( VarArray& held );
+    int CheckResolveReply( int reply );
     void ProcessOutput( StrPtr data, bool binary );
     void ProcessOutput( StrDict* data );
     void ProcessOutput( P4GoSpecData* data );
@@ -274,11 +390,18 @@ class P4GoClientUser
     P4GoSpecMgr* specMgr;
     P4GoResults results;
     StrArray* input;
+    StrArray* runInput;
+    ClientApi* clientApi;
+    bool retryRun;
+    bool attemptRefused;
+    VarArray attemptErrors;
+    VarArray finishedAttemptErrors;
     P4GoResolveHandler* resolveHandler;
     P4GoHandler* handler;
     P4GoProgress* progress;
     P4GoKeepAlive* keepAlive;
     P4GoFileSysBuffer* fileBuffer;
+    VarArray fileProxies;
     int debug;
     int apiLevel;
     int alive;

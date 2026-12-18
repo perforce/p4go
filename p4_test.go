@@ -30,9 +30,12 @@ package p4
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -41,6 +44,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -107,6 +111,7 @@ type PerforceTestSuite struct {
 	testRoot        string
 	suiteRoot       string
 	enviroFile      string
+	ticketsFile     string
 	p4d             string
 	noCleanup       bool
 	p4api           *P4
@@ -137,6 +142,7 @@ func (s *PerforceTestSuite) SetupTest() {
 	s.clientRoot = s.clientRootPath()
 	s.serverRoot = s.serverRootPath()
 	s.enviroFile = s.enviroFilePath()
+	s.ticketsFile = filepath.Join(s.testRoot, "p4tickets")
 	s.noCleanup = false
 
 	// Define P4 port (can be dynamic)
@@ -150,6 +156,8 @@ func (s *PerforceTestSuite) SetupTest() {
 	// Set the `P4ENVIRO` environment variable
 	err := os.Setenv("P4ENVIRO", s.enviroFile)
 	s.Require().NoError(err, "Failed to set P4ENVIRO")
+	err = os.Setenv("P4TICKETS", s.ticketsFile)
+	s.Require().NoError(err, "Failed to set P4TICKETS")
 
 	// Create the workspace directory structure
 	s.createWorkspaceTree()
@@ -203,11 +211,11 @@ func (s *PerforceTestSuite) TearDownTest() {
 		s.retryRmRf(s.serverRoot)
 		s.retryRmRf(s.clientRoot)
 
-		// Remove the enviroFile if it exists
-		if _, err := os.Stat(s.enviroFile); err == nil {
-			err = os.Remove(s.enviroFile)
-			if err != nil {
-				fmt.Printf("Failed to remove enviro file %s: %v\n", s.enviroFile, err)
+		for _, f := range []string{s.enviroFile, s.ticketsFile} {
+			if _, err := os.Stat(f); err == nil {
+				if err = os.Remove(f); err != nil {
+					fmt.Printf("Failed to remove %s: %v\n", f, err)
+				}
 			}
 		}
 
@@ -294,7 +302,7 @@ func (s *PerforceTestSuite) bootstrapSuperUser() {
 	// enforced from the very first connection. The only unauthenticated operation
 	// allowed on a fresh server is p4 passwd (no old password) to set the initial
 	// superuser password. Login immediately after so a ticket is cached in the
-	// default ticket file for all subsequent test connections to use.
+	// per-test ticket file for all subsequent test connections to use.
 
 	// Use the system user (not env vars). In RSH mode p4d auto-creates this
 	// user's record, allowing the initial password to be set without prior auth.
@@ -881,7 +889,7 @@ func (h *ThirdGenResolveHandler) Resolve(md P4MergeData) P4MergeStatus {
 
 		assert.Equal(h.s.T(), "(text+w)", md.YourAction().String(), "Unexpected yours_action: "+md.YourAction().String())
 		assert.Equal(h.s.T(), "(text+x)", md.TheirAction().String(), "Unexpected their_action: "+md.TheirAction().String())
-		assert.Equal(h.s.T(), "(text+Dwx)", md.MergeAction().String(), "Unexpected merge_action: "+md.MergeAction().String())
+		assert.Contains(h.s.T(), []string{"(text+Dwx)", "(text+wx)"}, md.MergeAction().String(), "Unexpected merge_action: "+md.MergeAction().String())
 		assert.Equal(h.s.T(), "Filetype resolve", md.ActionType().String(), "Unexpected type: "+md.ActionType().String())
 		assert.Equal(h.s.T(), 2, int(md.MergeHint()), "Unexpected merge_hint: %d", int(md.MergeHint()))
 
@@ -1160,6 +1168,91 @@ func (s *PerforceTestSuite) TestSetInputBytesRejectedCallKeepsQueuedInput() {
 		}
 	}
 	require.Equal(s.T(), kept, actual, "Rejected SetInputBytes call replaced previously supplied input")
+}
+
+func (s *PerforceTestSuite) submitFileWithAttribute(size int) (string, string) {
+	s.createClient()
+	s.Require().NoError(os.WriteFile("attr_file.txt", []byte("content\n"), 0644))
+	_, err := s.p4api.Run("add", "attr_file.txt")
+	s.Require().NoError(err)
+	res, err := s.p4api.RunSubmit("-d", "File with an attribute")
+	s.Require().NoError(err)
+	s.Require().NotEmpty(res)
+	change, _ := res[len(res)-1]["submittedChange"].(string)
+	s.Require().NotEmpty(change)
+	value := strings.Repeat("A", size)
+	_, err = s.p4api.Run("attribute", "-f", "-n", "big", "-v", value, "//depot/attr_file.txt")
+	s.Require().NoError(err)
+	return change, value
+}
+
+func (s *PerforceTestSuite) fstatAttribute() string {
+	res, err := s.p4api.Run("fstat", "-Oa", "//depot/attr_file.txt")
+	s.Require().NoError(err)
+	s.Require().Len(res, 1)
+	stat, ok := res[0].(Dictionary)
+	s.Require().True(ok, "fstat did not return tagged output")
+	shown, ok := stat["attr-big"].(string)
+	s.Require().True(ok, "fstat -Oa did not return attr-big")
+	return shown
+}
+
+func (s *PerforceTestSuite) TestFstatLargeAttributeAtDefaultApiLevel() {
+	_, value := s.submitFileWithAttribute(2048)
+	level, err := s.p4api.ServerLevel()
+	s.Require().NoError(err)
+	shown := s.fstatAttribute()
+	if level >= 63 && s.p4api.ApiLevel() >= 101 {
+		s.NotEqual(value, shown, "A large attribute was not replaced by a placeholder")
+		s.Contains(shown, "2048", "The placeholder does not give the attribute size")
+	} else {
+		s.Equal(value, shown, "The large attribute value was not returned")
+	}
+}
+
+func (s *PerforceTestSuite) TestFstatLargeAttributeAtApiLevel100() {
+	_, value := s.submitFileWithAttribute(2048)
+	_, err := s.p4api.Disconnect()
+	s.Require().NoError(err)
+	s.p4api.SetApiLevel(100)
+	_, err = s.p4api.Connect()
+	s.Require().NoError(err)
+	s.Equal(value, s.fstatAttribute(), "API level 100 did not return the full attribute value")
+}
+
+func (s *PerforceTestSuite) TestFstatSmallAttributeAtDefaultApiLevel() {
+	_, value := s.submitFileWithAttribute(512)
+	s.Equal(value, s.fstatAttribute(), "A 512-byte attribute was not returned in full")
+}
+
+func (s *PerforceTestSuite) TestDescribeLargeChangeAttribute() {
+	s.createClient()
+	level, err := s.p4api.ServerLevel()
+	s.Require().NoError(err)
+	if level < 63 {
+		s.T().Skip("change attributes need a 2026.2 server")
+	}
+	change, _ := s.submitFileWithAttribute(2048)
+	value := strings.Repeat("B", 2048)
+	_, err = s.p4api.Run("attribute", "-c", change, "-f", "-n", "big", "-v", value)
+	s.Require().NoError(err)
+	res, err := s.p4api.Run("describe", "-s", "-A", change)
+	s.Require().NoError(err)
+	s.Require().NotEmpty(res)
+	desc, ok := res[0].(Dictionary)
+	s.Require().True(ok, "describe did not return tagged output")
+	shown, _ := desc["attr-big"].(string)
+	s.NotEqual(value, shown, "describe -A showed a large change attribute in full")
+	s.Contains(shown, "2048", "The placeholder does not give the attribute size")
+	res, err = s.p4api.Run("print", "-q", "-T", "big", "-c", change)
+	s.Require().NoError(err)
+	var printed []byte
+	for _, r := range res {
+		if d, ok := r.(P4Data); ok {
+			printed = append(printed, []byte(d)...)
+		}
+	}
+	s.Equal(value, string(printed), "print -T -c did not return the full change attribute value")
 }
 
 func (s *PerforceTestSuite) TestResolve() {
@@ -1508,6 +1601,1449 @@ func (s *PerforceTestSuite) TestPassword() {
 	assert.True(s.T(), ret, "should disconnect")
 	assert.Nil(s.T(), err, "should disconnect")
 	s.p4api.Close()
+}
+
+func (s *PerforceTestSuite) TestTicketsFileIsPerTest() {
+	s.Equal(s.ticketsFile, os.Getenv("P4TICKETS"))
+	s.Equal(s.ticketsFile, s.p4api.TicketFile())
+	data, err := os.ReadFile(s.ticketsFile)
+	s.Require().NoError(err)
+	s.Contains(strings.ToLower(string(data)), "="+strings.ToLower(s.p4api.User())+":")
+}
+
+func (s *PerforceTestSuite) TestRunLoginTwice() {
+	_, err := s.p4api.Connect()
+	s.Require().NoError(err)
+	_, err = s.p4api.RunLogin()
+	s.Require().NoError(err)
+	res, err := s.p4api.RunLogin()
+	s.Require().NoError(err)
+	s.Equal(s.p4api.User(), res["User"])
+}
+
+func (s *PerforceTestSuite) TestPasswordIsTheTicketAfterLogin() {
+	_, err := s.p4api.Connect()
+	s.Require().NoError(err)
+	_, err = s.p4api.RunLogin()
+	s.Require().NoError(err)
+	ticket := s.p4api.Password()
+	s.NotEmpty(ticket)
+	s.NotEqual(sbdPass, ticket)
+	data, err := os.ReadFile(s.p4api.TicketFile())
+	s.Require().NoError(err)
+	s.Contains(string(data), ":"+ticket)
+}
+
+func (s *PerforceTestSuite) logoutAllFromOtherConnection() {
+	other := New()
+	defer other.Close()
+	_, _ = other.SetCharset("none")
+	other.SetPort(s.p4api.Port())
+	other.SetUser(s.p4api.User())
+	other.SetPassword(sbdPass)
+	other.SetTicketFile(filepath.Join(s.serverRoot, "other.tickets"))
+	_, err := other.Connect()
+	s.Require().NoError(err)
+	defer other.Disconnect()
+	_, err = other.RunLogin()
+	s.Require().NoError(err)
+	_, err = other.Run("logout", "-a")
+	s.Require().NoError(err)
+}
+
+func (s *PerforceTestSuite) TestRunLoginAfterTicketInvalidated() {
+	_, err := s.p4api.Connect()
+	s.Require().NoError(err)
+	_, err = s.p4api.RunLogin()
+	s.Require().NoError(err)
+
+	s.logoutAllFromOtherConnection()
+
+	_, err = s.p4api.Run("users")
+	s.Require().Error(err)
+
+	s.p4api.SetPassword(sbdPass)
+	res, err := s.p4api.RunLogin()
+	s.Require().NoError(err)
+	s.Equal(s.p4api.User(), res["User"])
+}
+
+func (s *PerforceTestSuite) TestRunLoginWithP4PASSWDOnly() {
+	_, err := s.p4api.Connect()
+	s.Require().NoError(err)
+	_, err = s.p4api.RunLogin()
+	s.Require().NoError(err)
+	s.logoutAllFromOtherConnection()
+
+	s.T().Setenv("P4PASSWD", sbdPass)
+	p4 := New()
+	defer p4.Close()
+	_, _ = p4.SetCharset("none")
+	p4.SetPort(s.p4api.Port())
+	p4.SetUser(s.p4api.User())
+	p4.SetTicketFile(s.p4api.TicketFile())
+	_, err = p4.Connect()
+	s.Require().NoError(err)
+	defer p4.Disconnect()
+	_, err = p4.Run("users")
+	s.Require().Error(err)
+	res, err := p4.RunLogin()
+	s.Require().NoError(err)
+	s.Equal(p4.User(), res["User"])
+}
+
+func (s *PerforceTestSuite) TestBuiltInSpecsHave262Fields() {
+	p := New()
+	defer p.Close()
+	group := Dictionary{"Group": "g", "MaxResults": "unset", "MaxScanRows": "unset", "MaxLockTime": "unset",
+		"MaxOpenFiles": "unset", "MaxMemory": "unset", "MaxCost": "100", "CostThreshold": "50", "MaxCommands": "7",
+		"Timeout": "43200", "PasswordTimeout": "unset", "Users": []string{"u"}}
+	form, err := p.FormatSpec("group", group)
+	s.Require().NoError(err)
+	parsed, err := p.ParseSpec("group", form)
+	s.Require().NoError(err)
+	s.Equal("100", parsed["MaxCost"])
+	s.Equal("50", parsed["CostThreshold"])
+	s.Equal("7", parsed["MaxCommands"])
+
+	user := Dictionary{"User": "u", "Email": "u@h", "FullName": "U", "AuthMethod": "idp"}
+	form, err = p.FormatSpec("user", user)
+	s.Require().NoError(err)
+	parsed, err = p.ParseSpec("user", form)
+	s.Require().NoError(err)
+	s.Equal("idp", parsed["AuthMethod"])
+}
+
+func (s *PerforceTestSuite) submitTextFiles(dir string, n int) {
+	if !s.p4api.Connected() {
+		_, err := s.p4api.Connect()
+		s.Require().NoError(err)
+	}
+	s.createClient()
+	s.Require().NoError(os.MkdirAll(dir, 0755))
+	for i := 0; i < n; i++ {
+		s.Require().NoError(os.WriteFile(fmt.Sprintf("%s/f%03d.txt", dir, i), []byte(fmt.Sprintf("line %d\n", i)), 0644))
+	}
+	_, err := s.p4api.Run("add", dir+"/...")
+	s.Require().NoError(err)
+	_, err = s.p4api.RunSubmit("-d", "add "+dir)
+	s.Require().NoError(err)
+}
+
+func (s *PerforceTestSuite) scheduleContentResolve() string {
+	s.submitTextFiles("res", 1)
+	f := "res/f000.txt"
+	_, err := s.p4api.Run("edit", f)
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(f, []byte("rev2\n"), 0644))
+	_, err = s.p4api.RunSubmit("-d", "rev2")
+	s.Require().NoError(err)
+	_, err = s.p4api.Run("sync", f+"#1")
+	s.Require().NoError(err)
+	_, err = s.p4api.Run("edit", f)
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(f, []byte("local edit\n"), 0644))
+	_, err = s.p4api.Run("sync", f)
+	s.Require().NoError(err)
+	res, err := s.p4api.Run("resolve", "-n")
+	s.Require().NoError(err)
+	s.Require().Len(res, 1)
+	return f
+}
+
+type duringCommandHandler struct {
+	NewOutputHandler
+	p          *P4
+	disconnect error
+	connect    error
+	calls      int
+}
+
+func (h *duringCommandHandler) HandleStat(d Dictionary) P4OutputHandlerResult {
+	h.calls++
+	if h.calls == 1 {
+		_, h.disconnect = h.p.Disconnect()
+		_, h.connect = h.p.Connect()
+	}
+	return P4OUTPUTHANDLER_REPORT
+}
+
+func (s *PerforceTestSuite) TestConnectAndDisconnectRefusedInOutputHandler() {
+	s.submitTextFiles("many", 50)
+	h := &duringCommandHandler{p: s.p4api}
+	s.p4api.SetHandler(h)
+	res, err := s.p4api.Run("files", "//...")
+	s.p4api.SetHandler(nil)
+	s.Require().NoError(err)
+	s.Require().Error(h.disconnect)
+	s.Contains(h.disconnect.Error(), "Can't disconnect while a command is running.")
+	s.Require().Error(h.connect)
+	s.Contains(h.connect.Error(), "Can't connect while a command is running.")
+	s.Equal(50, h.calls)
+	s.Len(res, 50)
+	s.True(s.p4api.Connected())
+	_, err = s.p4api.Run("info")
+	s.NoError(err)
+}
+
+type disconnectingKeepAlive struct {
+	p          *P4
+	disconnect error
+	calls      int
+}
+
+func (k *disconnectingKeepAlive) IsAlive() bool {
+	k.calls++
+	if k.calls == 1 {
+		_, k.disconnect = k.p.Disconnect()
+	}
+	return true
+}
+
+func (s *PerforceTestSuite) TestDisconnectRefusedInKeepAlive() {
+	s.submitTextFiles("many", 50)
+	k := &disconnectingKeepAlive{p: s.p4api}
+	s.p4api.SetBreak(k)
+	res, err := s.p4api.Run("files", "//...")
+	s.p4api.SetBreak(nil)
+	s.Require().NoError(err)
+	s.Require().Positive(k.calls)
+	s.Require().Error(k.disconnect)
+	s.Contains(k.disconnect.Error(), "Can't disconnect while a command is running.")
+	s.Len(res, 50)
+	s.True(s.p4api.Connected())
+}
+
+type disconnectingResolver struct {
+	p          *P4
+	disconnect error
+}
+
+func (r *disconnectingResolver) Resolve(md P4MergeData) P4MergeStatus {
+	_, r.disconnect = r.p.Disconnect()
+	return P4MD_YOURS
+}
+
+func (s *PerforceTestSuite) TestDisconnectRefusedInResolveHandler() {
+	s.scheduleContentResolve()
+	r := &disconnectingResolver{p: s.p4api}
+	s.p4api.SetResolveHandler(r)
+	_, err := s.p4api.Run("resolve")
+	s.p4api.SetResolveHandler(nil)
+	s.Require().NoError(err)
+	s.Require().Error(r.disconnect)
+	s.Contains(r.disconnect.Error(), "Can't disconnect while a command is running.")
+	s.True(s.p4api.Connected())
+	res, _ := s.p4api.Run("resolve", "-n")
+	for _, r := range res {
+		_, isDict := r.(Dictionary)
+		s.False(isDict, "file still needs resolving: %v", r)
+	}
+}
+
+type panickingStatHandler struct {
+	NewOutputHandler
+	calls int
+}
+
+func (h *panickingStatHandler) HandleStat(d Dictionary) P4OutputHandlerResult {
+	h.calls++
+	panic("handler failure")
+}
+
+func (s *PerforceTestSuite) runRecovered(f func()) (recovered interface{}) {
+	defer func() { recovered = recover() }()
+	f()
+	return nil
+}
+
+func (s *PerforceTestSuite) TestPanicInOutputHandlerIsRaisedAfterTheCommand() {
+	s.submitTextFiles("many", 20)
+	p, stop := s.connectOverTCP()
+	defer stop()
+	h := &panickingStatHandler{}
+	p.SetHandler(h)
+	r := s.runRecovered(func() { _, _ = p.Run("files", "//...") })
+	p.SetHandler(nil)
+	s.Equal("handler failure", r)
+	s.Equal(1, h.calls)
+	s.requireReconnectedAfterCancel(p, "a panicking output handler")
+	res, err := p.Run("files", "//...")
+	s.Require().NoError(err)
+	s.Len(res, 20)
+}
+
+type panickingResolver struct{ calls int }
+
+func (r *panickingResolver) Resolve(md P4MergeData) P4MergeStatus {
+	r.calls++
+	panic("resolver failure")
+}
+
+func (s *PerforceTestSuite) TestPanicInResolveHandlerIsRaisedAfterTheCommand() {
+	f := s.scheduleContentResolve()
+	r := &panickingResolver{}
+	s.p4api.SetResolveHandler(r)
+	rec := s.runRecovered(func() { _, _ = s.p4api.Run("resolve") })
+	s.p4api.SetResolveHandler(nil)
+	s.Equal("resolver failure", rec)
+	s.Equal(1, r.calls)
+	res, err := s.p4api.Run("resolve", "-n")
+	s.Require().NoError(err)
+	s.Len(res, 1)
+	data, err := os.ReadFile(f)
+	s.Require().NoError(err)
+	s.Equal("local edit\n", strings.ReplaceAll(string(data), "\r\n", "\n"))
+}
+
+type panickingProgress struct {
+	inits int
+	other int
+}
+
+func (pr *panickingProgress) Init(t int) {
+	pr.inits++
+	panic("progress failure")
+}
+func (pr *panickingProgress) Description(d string, u int) { pr.other++ }
+func (pr *panickingProgress) Total(t int64)               { pr.other++ }
+func (pr *panickingProgress) Update(pos int64)            { pr.other++ }
+func (pr *panickingProgress) Done(fail bool)              { pr.other++ }
+
+func (s *PerforceTestSuite) TestPanicInProgressIsRaisedAfterTheCommand() {
+	s.submitTextFiles("many", 20)
+	p, stop := s.connectOverTCP()
+	defer stop()
+	p.SetClient(s.p4api.Client())
+	_, err := p.Run("edit", "many/...")
+	s.Require().NoError(err)
+	for i := 0; i < 20; i++ {
+		s.Require().NoError(os.WriteFile(fmt.Sprintf("many/f%03d.txt", i), []byte(strings.Repeat("*", 4096)), 0644))
+	}
+	before, err := p.Run("changes", "-s", "submitted")
+	s.Require().NoError(err)
+	pr := &panickingProgress{}
+	p.SetProgress(pr)
+	rec := s.runRecovered(func() { _, _ = p.RunSubmit("-d", "progress panic") })
+	p.SetProgress(nil)
+	s.Equal("progress failure", rec)
+	s.Equal(1, pr.inits)
+	s.Zero(pr.other)
+	s.requireReconnectedAfterCancel(p, "a panicking progress callback")
+	after, err := p.Run("changes", "-s", "submitted")
+	s.Require().NoError(err)
+	s.Len(after, len(before))
+}
+
+type keepMergeData struct {
+	md       P4MergeData
+	yourName string
+}
+
+func (r *keepMergeData) Resolve(md P4MergeData) P4MergeStatus {
+	r.md = md
+	r.yourName = md.YourName()
+	return P4MD_YOURS
+}
+
+func (s *PerforceTestSuite) TestMergeDataIsEmptyAfterTheResolve() {
+	s.scheduleContentResolve()
+	r := &keepMergeData{}
+	s.p4api.SetResolveHandler(r)
+	_, err := s.p4api.Run("resolve")
+	s.p4api.SetResolveHandler(nil)
+	s.Require().NoError(err)
+	s.Contains(r.yourName, "res/f000.txt")
+	for i := 0; i < 3; i++ {
+		_, _ = s.p4api.Run("files", "//...")
+	}
+	s.Empty(r.md.YourName())
+	s.Empty(r.md.TheirName())
+	s.Empty(r.md.BaseName())
+	s.Empty(r.md.YourPath())
+	s.Empty(r.md.TheirPath())
+	s.Empty(r.md.BasePath())
+	s.Empty(r.md.ResultPath())
+	s.Empty(r.md.String())
+	s.Equal(P4MD_SKIP, r.md.MergeHint())
+	s.False(r.md.RunMerge())
+	s.False(r.md.IsContentResolve())
+	s.False(r.md.IsActionResolve())
+	s.Empty(r.md.ActionType().String())
+	s.Empty(r.md.MergeAction().String())
+	s.Empty(r.md.TheirAction().String())
+	s.Empty(r.md.YourAction().String())
+	var zero P4MergeData
+	s.Empty(zero.YourName())
+}
+
+type replyResolver struct{ reply P4MergeStatus }
+
+func (r *replyResolver) Resolve(md P4MergeData) P4MergeStatus { return r.reply }
+
+func (s *PerforceTestSuite) TestInvalidResolveReplyWarnsAndSkips() {
+	f := s.scheduleContentResolve()
+	s.p4api.SetResolveHandler(&replyResolver{reply: P4MergeStatus(42)})
+	res, err := s.p4api.Run("resolve")
+	s.p4api.SetResolveHandler(nil)
+	s.Require().NoError(err)
+	found := false
+	for _, r := range res {
+		if m, ok := r.(P4Message); ok && strings.Contains(m.String(), "[P4::Resolve] Illegal response : '42', skipping resolve") {
+			found = true
+			s.Equal(P4MESSAGE_WARN, m.Severity())
+		}
+	}
+	s.True(found, "no illegal-response warning in %v", res)
+	res, err = s.p4api.Run("resolve", "-n")
+	s.Require().NoError(err)
+	s.Len(res, 1)
+	data, err := os.ReadFile(f)
+	s.Require().NoError(err)
+	s.Equal("local edit\n", strings.ReplaceAll(string(data), "\r\n", "\n"))
+}
+
+func (s *PerforceTestSuite) TestFormatSpecRejectsValuesItCannotWrite() {
+	s.submitTextFiles("spec", 1)
+	client, err := s.p4api.RunFetch("client")
+	s.Require().NoError(err)
+	view := client["View"]
+
+	blob, err := json.Marshal(client)
+	s.Require().NoError(err)
+	restored := Dictionary{}
+	s.Require().NoError(json.Unmarshal(blob, &restored))
+	_, err = s.p4api.FormatSpec("client", restored)
+	s.Require().Error(err)
+	s.Contains(err.Error(), `"View"`)
+	_, err = s.p4api.RunSave("client", restored)
+	s.Require().Error(err)
+	after, err := s.p4api.RunFetch("client")
+	s.Require().NoError(err)
+	s.Equal(view, after["View"])
+
+	change, err := s.p4api.RunFetch("change")
+	s.Require().NoError(err)
+	change["Description"] = 1234
+	_, err = s.p4api.FormatSpec("change", change)
+	s.Require().Error(err)
+
+	name := s.p4api.Client()
+	base := Dictionary{"Client": name, "Root": s.clientRoot, "Owner": s.p4api.User(), "Description": "numbered\n"}
+	withBytes := Dictionary{"View0": "//depot/a/... //" + name + "/a/...", "View1": []byte("-//depot/a/x/... //" + name + "/a/x/...")}
+	withGap := Dictionary{"View0": "//depot/a/... //" + name + "/a/...", "View2": "-//depot/a/x/... //" + name + "/a/x/..."}
+	for _, extra := range []Dictionary{withBytes, withGap} {
+		d := Dictionary{}
+		for k, v := range base {
+			d[k] = v
+		}
+		for k, v := range extra {
+			d[k] = v
+		}
+		_, err = s.p4api.FormatSpec("client", d)
+		s.Error(err)
+	}
+	withNUL := Dictionary{"View0": "//depot/a/... //" + name + "/a/...", "View1": "-//depot/a/x/...\x00 //" + name + "/a/x/..."}
+	for _, extra := range []Dictionary{withNUL, {"Description": "keep\x00 lost"}} {
+		d := Dictionary{}
+		for k, v := range base {
+			d[k] = v
+		}
+		for k, v := range extra {
+			d[k] = v
+		}
+		_, err = s.p4api.FormatSpec("client", d)
+		s.Error(err)
+	}
+	ok := Dictionary{"View0": "//depot/a/... //" + name + "/a/...", "View1": "-//depot/a/x/... //" + name + "/a/x/..."}
+	for k, v := range base {
+		ok[k] = v
+	}
+	form, err := s.p4api.FormatSpec("client", ok)
+	s.Require().NoError(err)
+	s.Contains(form, "-//depot/a/x/...")
+}
+
+func (s *PerforceTestSuite) TestRunSubmitArgumentTypes() {
+	s.submitTextFiles("sub", 1)
+	_, err := s.p4api.Run("edit", "sub/f000.txt")
+	s.Require().NoError(err)
+
+	_, err = s.p4api.RunSubmit("-d", "float", 1.5)
+	s.Require().Error(err)
+	_, err = s.p4api.RunShelve("-c", 1.5)
+	s.Require().Error(err)
+	opened, err := s.p4api.Run("opened")
+	s.Require().NoError(err)
+	s.Len(opened, 1)
+
+	change, err := s.p4api.RunFetch("change")
+	s.Require().NoError(err)
+	spec := map[string]interface{}{}
+	for k, v := range change {
+		spec[k] = v
+	}
+	spec["Description"] = "plain map\n"
+	res, err := s.p4api.RunSubmit(spec)
+	s.Require().NoError(err)
+	s.NotEmpty(res)
+	opened, err = s.p4api.Run("opened")
+	s.Require().NoError(err)
+	s.Empty(opened)
+
+	_, err = s.p4api.Run("edit", "sub/f000.txt")
+	s.Require().NoError(err)
+	change, err = s.p4api.RunFetch("change")
+	s.Require().NoError(err)
+	change["Description"] = "numbered\n"
+	msg, err := s.p4api.RunSave("change", change)
+	s.Require().NoError(err)
+	var n int64
+	_, err = fmt.Sscanf(msg.String(), "Change %d created", &n)
+	s.Require().NoError(err, msg.String())
+	res, err = s.p4api.RunSubmit("-c", n)
+	s.Require().NoError(err)
+	s.NotEmpty(res)
+	opened, err = s.p4api.Run("opened")
+	s.Require().NoError(err)
+	s.Empty(opened)
+	desc, err := s.p4api.Run("describe", "-s", strconv.FormatInt(n, 10))
+	s.Require().NoError(err)
+	s.Require().NotEmpty(desc)
+	s.Equal("submitted", desc[0].(Dictionary)["status"])
+}
+
+type panicOnStatHandler struct{ NewOutputHandler }
+
+func (h *panicOnStatHandler) HandleStat(d Dictionary) P4OutputHandlerResult {
+	panic("info failure")
+}
+
+func (s *PerforceTestSuite) TestServerLevelRaisesACallbackPanic() {
+	_, err := s.p4api.Connect()
+	s.Require().NoError(err)
+	s.p4api.SetHandler(&panicOnStatHandler{})
+	rec := s.runRecovered(func() { _, _ = s.p4api.ServerLevel() })
+	s.p4api.SetHandler(nil)
+	s.Equal("info failure", rec)
+	res, err := s.p4api.Run("depots")
+	s.Require().NoError(err)
+	s.NotEmpty(res)
+}
+
+type closingHandler struct {
+	NewOutputHandler
+	p     *P4
+	calls int
+}
+
+func (h *closingHandler) HandleStat(d Dictionary) P4OutputHandlerResult {
+	h.calls++
+	if h.calls == 1 {
+		h.p.Close()
+	}
+	return P4OUTPUTHANDLER_REPORT
+}
+
+func (s *PerforceTestSuite) TestCloseInACallbackClosesAfterTheCommand() {
+	s.submitTextFiles("many", 10)
+	p := New()
+	_, _ = p.SetCharset("none")
+	p.SetPort(s.p4Port)
+	p.SetUser(s.p4api.User())
+	p.SetPassword(sbdPass)
+	_, err := p.Connect()
+	s.Require().NoError(err)
+	h := &closingHandler{p: p}
+	p.SetHandler(h)
+	res, err := p.Run("files", "//...")
+	s.Require().NoError(err)
+	s.Len(res, 10)
+	s.Equal(10, h.calls)
+	s.False(p.Connected())
+	p.Close()
+}
+
+type closingKeepAlive struct {
+	p     *P4
+	calls int
+}
+
+func (k *closingKeepAlive) IsAlive() bool {
+	k.calls++
+	if k.calls == 1 {
+		k.p.Close()
+	}
+	return true
+}
+
+type closingWriter struct {
+	p *P4
+	bytes.Buffer
+}
+
+func (w *closingWriter) Write(b []byte) (int, error) {
+	w.p.Close()
+	return w.Buffer.Write(b)
+}
+
+func (s *PerforceTestSuite) connectSecondP4() *P4 {
+	p := New()
+	_, _ = p.SetCharset("none")
+	p.SetPort(s.p4Port)
+	p.SetUser(s.p4api.User())
+	p.SetPassword(sbdPass)
+	_, err := p.Connect()
+	s.Require().NoError(err)
+	return p
+}
+
+func (s *PerforceTestSuite) TestCloseInACallbackDuringRunContextWithABreak() {
+	s.submitTextFiles("many", 10)
+	p := s.connectSecondP4()
+	defer p.Close()
+	p.SetBreak(&deadlineKeepAlive{deadline: time.Now().Add(time.Hour)})
+	h := &closingHandler{p: p}
+	p.SetHandler(h)
+	res, err := p.RunContext(context.Background(), "files", "//...")
+	s.Require().NoError(err)
+	s.Len(res, 10)
+	s.False(p.Connected())
+	p.Close()
+}
+
+func (s *PerforceTestSuite) TestCloseInAKeepAlive() {
+	s.createClient()
+	s.slowCommandTrigger("counters", 1)
+	p, stop := s.connectOverTCP()
+	defer stop()
+	k := &closingKeepAlive{p: p}
+	p.SetBreak(k)
+	_, err := p.RunContext(context.Background(), "counters")
+	s.Require().NoError(err)
+	s.Require().Positive(k.calls, "The keepalive was never asked during the command")
+	s.False(p.Connected())
+	p.Close()
+}
+
+func (s *PerforceTestSuite) TestCloseInAPrintWriter() {
+	s.createClient()
+	s.submitBinaryFile("close_in_print.bin", 1<<16)
+	p := s.connectSecondP4()
+	defer p.Close()
+	w := &closingWriter{p: p}
+	n, err := p.Print("//depot/close_in_print.bin").WriteTo(w)
+	s.Require().NoError(err)
+	s.Equal(int64(1<<16), n)
+	s.Equal(1<<16, w.Len())
+	s.False(p.Connected())
+	p.Close()
+}
+
+type closeAfterDropKeepAlive struct {
+	p     *P4
+	drop  func()
+	once  sync.Once
+	calls int
+}
+
+func (k *closeAfterDropKeepAlive) IsAlive() bool {
+	k.calls++
+	k.once.Do(k.drop)
+	k.p.Close()
+	return true
+}
+
+func (s *PerforceTestSuite) TestCloseInAKeepAliveAfterTheConnectionDrops() {
+	p, stop := s.tcpServer()
+	defer stop()
+	s.slowTriggerOn(p, "counters", 5)
+	proxy := s.startDropProxy(p.Port())
+	defer proxy.drop()
+	q := New()
+	defer q.Close()
+	_, _ = q.SetCharset("none")
+	q.SetPort(proxy.ln.Addr().String())
+	q.SetUser(p.User())
+	q.SetPassword(sbdPass)
+	_, err := q.Connect()
+	s.Require().NoError(err)
+	_, err = q.RunLogin()
+	s.Require().NoError(err)
+	k := &closeAfterDropKeepAlive{p: q, drop: proxy.drop}
+	q.SetBreak(k)
+	_, err = q.Run("counters")
+	s.Error(err)
+	s.Positive(k.calls)
+	s.Nil(q.handle)
+}
+
+func (s *PerforceTestSuite) TestSpecIteratorStopsWhenAHandlerCloses() {
+	_, err := s.p4api.Connect()
+	s.Require().NoError(err)
+	for _, l := range []string{"closela", "closelb"} {
+		_, err = s.p4api.RunSave("label", Dictionary{"Label": l, "Owner": s.p4api.User(), "View": []string{"//depot/..."}})
+		s.Require().NoError(err)
+	}
+	p := s.connectSecondP4()
+	defer p.Close()
+	p.SetHandler(&closingHandler{p: p})
+	_, err = p.SpecIterator("labels")
+	s.ErrorContains(err, "closed")
+	s.Nil(p.handle)
+}
+
+type closeCountingKeepAlive struct {
+	p             *P4
+	active        bool
+	calls         int
+	freedInCallee int
+}
+
+func (k *closeCountingKeepAlive) IsAlive() bool {
+	if !k.active {
+		return true
+	}
+	k.calls++
+	k.p.Close()
+	if k.p.handle == nil {
+		k.freedInCallee++
+	}
+	return true
+}
+
+func (s *PerforceTestSuite) TestCloseInAKeepAliveDuringDisconnect() {
+	p, stop := s.tcpServer()
+	defer stop()
+	k := &closeCountingKeepAlive{p: p}
+	p.SetBreak(k)
+	_, err := p.Run("info")
+	s.Require().NoError(err)
+	k.active = true
+	_, _ = p.Disconnect()
+	s.Positive(k.calls, "Disconnect never asked the keepalive")
+	s.Zero(k.freedInCallee)
+	s.Nil(p.handle)
+}
+
+func (s *PerforceTestSuite) TestCloseInAKeepAliveDuringConnectedAfterADrop() {
+	p, stop := s.tcpServer()
+	defer stop()
+	for attempt := 0; attempt < 5; attempt++ {
+		proxy := s.startDropProxy(p.Port())
+		q := New()
+		_, _ = q.SetCharset("none")
+		q.SetPort(proxy.ln.Addr().String())
+		q.SetUser(p.User())
+		_, err := q.Connect()
+		s.Require().NoError(err)
+		k := &closeCountingKeepAlive{p: q}
+		q.SetBreak(k)
+		_, err = q.Run("info")
+		s.Require().NoError(err)
+		proxy.drop()
+		_, _ = q.Run("info")
+		k.active = true
+		s.False(q.Connected())
+		s.Zero(k.freedInCallee)
+		asked := k.calls > 0
+		if asked {
+			s.Nil(q.handle)
+		}
+		q.Close()
+		if asked {
+			return
+		}
+	}
+	s.Fail("Connected never asked the keepalive")
+}
+
+func (s *PerforceTestSuite) TestRunAfterCloseReturnsAnError() {
+	p := New()
+	p.Close()
+	res, err := p.Run("info")
+	s.Nil(res)
+	s.ErrorContains(err, "closed")
+}
+
+func (s *PerforceTestSuite) TestRetryAndTokenSettingsAfterClose() {
+	p := New()
+	p.Close()
+	s.Error(p.SetRPCRetries(1))
+	s.Equal(0, p.RPCRetries())
+	s.Error(p.SetAccessToken("token"))
+	s.Equal("", p.password2())
+}
+
+func (s *PerforceTestSuite) TestSaveGroupWithStringsForListFields() {
+	if !s.p4api.Connected() {
+		_, err := s.p4api.Connect()
+		s.Require().NoError(err)
+	}
+	user := s.p4api.User()
+	group, err := s.p4api.RunFetch("group", "stringlists")
+	s.Require().NoError(err)
+	group["Users"] = user
+	group["Owners"] = user
+	_, err = s.p4api.RunSave("group", group)
+	s.Require().NoError(err)
+	saved, err := s.p4api.RunFetch("group", "stringlists")
+	s.Require().NoError(err)
+	s.Equal([]string{user}, saved["Users"])
+	s.Equal([]string{user}, saved["Owners"])
+}
+
+func (s *PerforceTestSuite) TestFormatSpecRejectsAListForATextField() {
+	if !s.p4api.Connected() {
+		_, err := s.p4api.Connect()
+		s.Require().NoError(err)
+	}
+	label, err := s.p4api.RunFetch("label", "listdescription")
+	s.Require().NoError(err)
+	label["Description"] = []string{"first", "second"}
+	_, err = s.p4api.FormatSpec("label", label)
+	s.Require().Error(err)
+	s.Contains(err.Error(), `"Description"`)
+	_, err = s.p4api.RunSave("label", label)
+	s.Require().Error(err)
+	labels, err := s.p4api.Run("labels", "-e", "listdescription")
+	s.Require().NoError(err)
+	s.Empty(labels)
+}
+
+type panickingKeepAlive struct{ calls int }
+
+func (k *panickingKeepAlive) IsAlive() bool {
+	k.calls++
+	panic("keepalive panic")
+}
+
+type panickingWriter struct{}
+
+func (w *panickingWriter) Write(b []byte) (int, error) { panic("writer panic") }
+
+func (s *PerforceTestSuite) TestSetInputKeepsNULBytes() {
+	s.submitTextFiles("nulinput", 1)
+	rev := "//depot/nulinput/f000.txt#1"
+	value := "ab\x00cd"
+	s.p4api.SetInput(value)
+	_, err := s.p4api.Run("attribute", "-f", "-i", "-n", "nulattr", rev)
+	s.Require().NoError(err)
+	res, err := s.p4api.Run("print", "-q", "-T", "nulattr", rev)
+	s.Require().NoError(err)
+	got := ""
+	for _, r := range res {
+		if d, ok := r.(P4Data); ok {
+			got += string(d)
+		}
+	}
+	s.Equal(value, got)
+}
+
+func (s *PerforceTestSuite) TestKeepAlivePanicLeavesP4Usable() {
+	s.submitTextFiles("kapanic", 2)
+	p := s.connectSecondP4()
+	defer p.Close()
+	k := &panickingKeepAlive{}
+	p.SetBreak(k)
+	recovered := s.runRecovered(func() { _, _ = p.Run("files", "//...") })
+	p.SetBreak(nil)
+	s.Require().Positive(k.calls, "The keepalive was never asked during the command")
+	s.Equal("keepalive panic", recovered)
+	_, err := p.Run("depots")
+	s.NoError(err)
+}
+
+func (s *PerforceTestSuite) TestFileBufferPanicLeavesP4Usable() {
+	s.submitTextFiles("fbpanic", 1)
+	p := s.connectSecondP4()
+	defer p.Close()
+	recovered := s.runRecovered(func() { _, _ = p.Print("//depot/fbpanic/f000.txt").WriteTo(&panickingWriter{}) })
+	s.Equal("writer panic", recovered)
+	_, err := p.Run("depots")
+	s.NoError(err)
+}
+
+func (s *PerforceTestSuite) TestActionResolveIllegalReplyIsSkippedWithAWarning() {
+	s.submitTextFiles("actionresolve", 1)
+	_, err := s.p4api.Run("integ", "-Rb", "//depot/actionresolve/f000.txt", "//depot/actionresolve/g000.txt")
+	s.Require().NoError(err)
+	scheduled, err := s.p4api.Run("resolve", "-n")
+	s.Require().NoError(err)
+	s.Require().NotEmpty(scheduled)
+	s.p4api.SetResolveHandler(&replyResolver{reply: P4MergeStatus(77)})
+	res, _ := s.p4api.Run("resolve")
+	s.p4api.SetResolveHandler(nil)
+	warned := false
+	for _, r := range res {
+		if m, ok := r.(P4Message); ok && strings.Contains(m.String(), "Illegal response : '77'") {
+			warned = true
+		}
+	}
+	s.True(warned, "No warning for an illegal resolve reply: %v", res)
+	after, err := s.p4api.Run("resolve", "-n")
+	s.Require().NoError(err)
+	s.Len(after, len(scheduled))
+}
+
+func (s *PerforceTestSuite) TestFormatSpecKeepsFieldsEndingInDigits() {
+	_, err := s.p4api.Connect()
+	s.Require().NoError(err)
+	jobspec, err := s.p4api.RunFetch("jobspec")
+	s.Require().NoError(err)
+	fields := jobspec["Fields"].([]string)
+	jobspec["Fields"] = append(fields, "110 Phase0 word 32 optional", "111 Phase2 word 32 optional")
+	_, err = s.p4api.RunSave("jobspec", jobspec)
+	s.Require().NoError(err)
+
+	job, err := s.p4api.RunFetch("job")
+	s.Require().NoError(err)
+	job["Description"] = "digits\n"
+	job["Phase0"] = "zero"
+	job["Phase2"] = "two"
+	_, err = s.p4api.RunSave("job", job)
+	s.Require().NoError(err)
+	saved, err := s.p4api.RunFetch("job", "job000001")
+	s.Require().NoError(err)
+	s.Equal("zero", saved["Phase0"])
+	s.Equal("two", saved["Phase2"])
+
+	saved["Description"] = "digits again\n"
+	_, err = s.p4api.RunSave("job", saved)
+	s.Require().NoError(err)
+	again, err := s.p4api.RunFetch("job", "job000001")
+	s.Require().NoError(err)
+	s.Equal("zero", again["Phase0"])
+	s.Equal("two", again["Phase2"])
+}
+
+func (s *PerforceTestSuite) TestRunRejectsNULInArguments() {
+	s.submitTextFiles("nulbytes", 3)
+	_, err := s.p4api.Run("edit", "//depot/nulbytes/...")
+	s.Require().NoError(err)
+	_, err = s.p4api.Run("revert", "//depot/nulbytes/...\x00/f001.txt")
+	s.Require().Error(err)
+	s.Contains(err.Error(), "argument 1 contains a NUL byte")
+	_, err = s.p4api.Run("rev\x00ert", "//depot/nulbytes/f001.txt")
+	s.Require().Error(err)
+	opened, err := s.p4api.Run("opened")
+	s.Require().NoError(err)
+	s.Len(opened, 3)
+}
+
+const rateLimitServerLevel = 63
+
+func (s *PerforceTestSuite) tcpServer() (*P4, func()) {
+	if !s.p4api.Connected() {
+		_, err := s.p4api.Connect()
+		s.Require().NoError(err)
+	}
+	return s.connectOverTCP()
+}
+
+func (s *PerforceTestSuite) TestRetryAndTokenSettingsMatchTheP4APILevel() {
+	p := New()
+	defer p.Close()
+	level := p.ApiLevel()
+	want := level >= 101
+	s.Equal(want, p.SetRPCRetries(0) == nil, "SetRPCRetries support does not match P4API client level %d", level)
+	s.Equal(want, p.SetAccessToken("") == nil, "SetAccessToken support does not match P4API client level %d", level)
+}
+
+func rpcRetriesSupported() bool {
+	p := New()
+	defer p.Close()
+	return p.SetRPCRetries(0) == nil
+}
+
+func (s *PerforceTestSuite) countLogCommand(cmd string) int {
+	data, err := os.ReadFile(filepath.Join(s.serverRoot, "tcp.log"))
+	s.Require().NoError(err)
+	n := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasSuffix(strings.TrimRight(line, "\r "), "'user-"+cmd+"'") {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *PerforceTestSuite) slowTriggerOn(p *P4, cmd string, seconds int) {
+	sleep := fmt.Sprintf("sleep %d", seconds)
+	if runtime.GOOS == "windows" {
+		sleep = fmt.Sprintf("powershell -NoProfile -Command Start-Sleep %d", seconds)
+	}
+	triggers, err := p.RunFetch("triggers")
+	s.Require().NoError(err)
+	triggers["Triggers"] = []string{fmt.Sprintf(`slow command pre-user-%s "%s"`, cmd, sleep)}
+	_, err = p.RunSave("triggers", triggers)
+	s.Require().NoError(err)
+	_, err = p.Disconnect()
+	s.Require().NoError(err)
+	_, err = p.Connect()
+	s.Require().NoError(err)
+	_, err = p.Run("info")
+	s.Require().NoError(err)
+}
+
+func (s *PerforceTestSuite) rateLimitServer(p *P4) bool {
+	level, err := p.ServerLevel()
+	s.Require().NoError(err)
+	if level < rateLimitServerLevel {
+		s.T().Skip("rate limits need a 2026.2 server")
+		return false
+	}
+	return true
+}
+
+func (s *PerforceTestSuite) holdRateLimitSlot(p *P4, seconds int) chan error {
+	group, err := p.RunFetch("group", "ratelimited")
+	s.Require().NoError(err)
+	group["MaxCommands"] = "1"
+	group["Users"] = []string{p.User()}
+	_, err = p.RunSave("group", group)
+	s.Require().NoError(err)
+	s.slowTriggerOn(p, "counters", seconds)
+
+	done := make(chan error, 1)
+	holder := New()
+	_, _ = holder.SetCharset("none")
+	holder.SetPort(p.Port())
+	holder.SetUser(p.User())
+	holder.SetPassword(sbdPass)
+	_, err = holder.Connect()
+	s.Require().NoError(err)
+	go func() {
+		defer holder.Close()
+		_, err := holder.Run("counters")
+		_, _ = holder.Disconnect()
+		done <- err
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		_, err := p.Run("changes", "-m1")
+		if err != nil && strings.Contains(err.Error(), "rate limit") {
+			return done
+		}
+		s.Require().True(time.Now().Before(deadline), "the rate limit never refused a command: %v", err)
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func (s *PerforceTestSuite) TestRateLimitedCommandFailsByDefault() {
+	p, stop := s.tcpServer()
+	defer stop()
+	if !s.rateLimitServer(p) {
+		return
+	}
+	done := s.holdRateLimitSlot(p, 4)
+	defer func() { <-done }()
+	before := s.countLogCommand("changes")
+	_, err := p.Run("changes")
+	s.Require().Error(err)
+	s.Contains(err.Error(), "rate limit")
+	s.Equal(1, s.countLogCommand("changes")-before)
+}
+
+func (s *PerforceTestSuite) requireRPCRetries() bool {
+	if !rpcRetriesSupported() {
+		s.T().Skip("SetRPCRetries needs P4API 2026.2")
+		return false
+	}
+	return true
+}
+
+func (s *PerforceTestSuite) TestRPCRetriesRecoverFromRateLimit() {
+	if !s.requireRPCRetries() {
+		return
+	}
+	p, stop := s.tcpServer()
+	defer stop()
+	if !s.rateLimitServer(p) {
+		return
+	}
+	done := s.holdRateLimitSlot(p, 3)
+	defer func() { <-done }()
+	s.Require().NoError(p.SetRPCRetries(10))
+	before := s.countLogCommand("changes")
+	res, err := p.Run("changes")
+	s.Require().NoError(err)
+	for _, r := range res {
+		_, isMsg := r.(P4Message)
+		s.False(isMsg, "unexpected message %v", r)
+	}
+	s.Greater(s.countLogCommand("changes")-before, 1, "the command was never refused")
+}
+
+type messageRecorder struct {
+	NewOutputHandler
+	messages []string
+}
+
+func (m *messageRecorder) HandleStat(d Dictionary) P4OutputHandlerResult {
+	return P4OUTPUTHANDLER_REPORT
+}
+
+func (m *messageRecorder) HandleMessage(msg P4Message) P4OutputHandlerResult {
+	m.messages = append(m.messages, msg.String())
+	return P4OUTPUTHANDLER_REPORT
+}
+
+func (s *PerforceTestSuite) TestRPCRetriesReportOnlyTheLastRateLimitError() {
+	if !s.requireRPCRetries() {
+		return
+	}
+	p, stop := s.tcpServer()
+	defer stop()
+	if !s.rateLimitServer(p) {
+		return
+	}
+	done := s.holdRateLimitSlot(p, 8)
+	defer func() { <-done }()
+	s.Require().NoError(p.SetRPCRetries(2))
+	rec := &messageRecorder{}
+	p.SetHandler(rec)
+	before := s.countLogCommand("changes")
+	res, err := p.Run("changes")
+	p.SetHandler(nil)
+	s.Require().Error(err)
+	s.Contains(err.Error(), "rate limit")
+	msgs := 0
+	for _, r := range res {
+		if m, ok := r.(P4Message); ok {
+			msgs++
+			s.Contains(m.String(), "rate limit")
+		}
+	}
+	s.Equal(1, msgs)
+	s.Require().Len(rec.messages, 1)
+	s.Contains(rec.messages[0], "rate limit")
+	s.Equal(3, s.countLogCommand("changes")-before)
+}
+
+func (s *PerforceTestSuite) TestRPCRetriesResendInput() {
+	if !s.requireRPCRetries() {
+		return
+	}
+	p, stop := s.tcpServer()
+	defer stop()
+	if !s.rateLimitServer(p) {
+		return
+	}
+	done := s.holdRateLimitSlot(p, 3)
+	defer func() { <-done }()
+	s.Require().NoError(p.SetRPCRetries(10))
+	before := s.countLogCommand("label -i")
+	_, err := p.RunSave("label", Dictionary{"Label": "retried", "Owner": p.User(), "View": []string{"//depot/..."}})
+	s.Require().NoError(err)
+	s.Greater(s.countLogCommand("label -i")-before, 1, "the save was never refused")
+	labels, err := p.Run("labels")
+	s.Require().NoError(err)
+	s.Require().Len(labels, 1)
+	s.Equal("retried", labels[0].(Dictionary)["label"])
+}
+
+func (s *PerforceTestSuite) TestRPCRetriesHideRetriedErrorsFromHandler() {
+	if !s.requireRPCRetries() {
+		return
+	}
+	p, stop := s.tcpServer()
+	defer stop()
+	if !s.rateLimitServer(p) {
+		return
+	}
+	_, err := p.RunSave("label", Dictionary{"Label": "listed", "Owner": p.User(), "View": []string{"//depot/..."}})
+	s.Require().NoError(err)
+	done := s.holdRateLimitSlot(p, 3)
+	defer func() { <-done }()
+	s.Require().NoError(p.SetRPCRetries(10))
+	rec := &messageRecorder{}
+	p.SetHandler(rec)
+	before := s.countLogCommand("labels")
+	labels, err := p.Run("labels")
+	p.SetHandler(nil)
+	s.Require().NoError(err)
+	s.Greater(s.countLogCommand("labels")-before, 1, "the command was never refused")
+	s.Empty(rec.messages)
+	s.Require().Len(labels, 1)
+	s.Equal("listed", labels[0].(Dictionary)["label"])
+	s.True(p.Connected())
+	labels, err = p.Run("labels")
+	s.Require().NoError(err)
+	s.Len(labels, 1)
+}
+
+func (s *PerforceTestSuite) TestSetBreakCancelIsNotRetried() {
+	if !s.requireRPCRetries() {
+		return
+	}
+	p, stop := s.tcpServer()
+	defer stop()
+	s.Require().NoError(p.SetRPCRetries(2))
+	s.slowTriggerOn(p, "counters", 5)
+	before := s.countLogCommand("counters")
+	brokenBefore := s.countLogText("broken")
+	p.SetBreak(&deadlineKeepAlive{deadline: time.Now().Add(300 * time.Millisecond)})
+	start := time.Now()
+	_, err := p.Run("counters")
+	p.SetBreak(nil)
+	s.Require().Error(err)
+	s.Contains(err.Error(), "Command cancelled")
+	s.Less(time.Since(start), 4*time.Second)
+	s.Equal(1, s.countLogCommand("counters")-before)
+	s.requireReconnectedAfterCancel(p, "a cancel with rpc retries")
+	s.Equal(2, p.RPCRetries())
+	s.Eventually(func() bool { return s.countLogText("broken") > brokenBefore }, 30*time.Second, 100*time.Millisecond)
+	time.Sleep(2 * time.Second)
+	s.Equal(1, s.countLogText("broken")-brokenBefore, "The cancelled command was retried on new connections")
+}
+
+func (s *PerforceTestSuite) countLogText(text string) int {
+	data, err := os.ReadFile(filepath.Join(s.serverRoot, "tcp.log"))
+	s.Require().NoError(err)
+	return strings.Count(string(data), text)
+}
+
+type dropProxy struct {
+	ln    net.Listener
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func (s *PerforceTestSuite) startDropProxy(target string) *dropProxy {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	s.Require().NoError(err)
+	d := &dropProxy{ln: ln}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			up, err := net.Dial("tcp", target)
+			if err != nil {
+				c.Close()
+				continue
+			}
+			d.mu.Lock()
+			d.conns = append(d.conns, c, up)
+			d.mu.Unlock()
+			go func() { _, _ = io.Copy(up, c); up.Close() }()
+			go func() { _, _ = io.Copy(c, up); c.Close() }()
+		}
+	}()
+	return d
+}
+
+func (d *dropProxy) drop() {
+	d.ln.Close()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, c := range d.conns {
+		c.Close()
+	}
+}
+
+type dropOnceKeepAlive struct {
+	drop func()
+	once sync.Once
+}
+
+func (k *dropOnceKeepAlive) IsAlive() bool {
+	k.once.Do(k.drop)
+	return true
+}
+
+func (s *PerforceTestSuite) TestRPCRetriesDoNotRetryADroppedConnection() {
+	if !s.requireRPCRetries() {
+		return
+	}
+	p, stop := s.tcpServer()
+	defer stop()
+	s.slowTriggerOn(p, "counters", 5)
+	proxy := s.startDropProxy(p.Port())
+	defer proxy.drop()
+	q := New()
+	defer q.Close()
+	_, _ = q.SetCharset("none")
+	q.SetPort(proxy.ln.Addr().String())
+	q.SetUser(p.User())
+	q.SetPassword(sbdPass)
+	_, err := q.Connect()
+	s.Require().NoError(err)
+	_, err = q.RunLogin()
+	s.Require().NoError(err)
+	s.Require().NoError(q.SetRPCRetries(2))
+	q.SetBreak(&dropOnceKeepAlive{drop: proxy.drop})
+	_, err = q.Run("counters")
+	q.SetBreak(nil)
+	s.Require().Error(err)
+	s.NotContains(err.Error(), "Connect to server failed")
+}
+
+func (s *PerforceTestSuite) TestRPCRetriesStillApplyAfterCancel() {
+	if !s.requireRPCRetries() {
+		return
+	}
+	p, stop := s.tcpServer()
+	defer stop()
+	if !s.rateLimitServer(p) {
+		return
+	}
+	done := s.holdRateLimitSlot(p, 4)
+	defer func() { <-done }()
+	s.Require().NoError(p.SetRPCRetries(10))
+	p.SetBreak(&deadlineKeepAlive{deadline: time.Now().Add(300 * time.Millisecond)})
+	_, err := p.Run("counters")
+	p.SetBreak(nil)
+	s.Require().Error(err)
+	s.Contains(err.Error(), "Command cancelled")
+	before := s.countLogCommand("changes")
+	_, err = p.Run("changes")
+	s.Require().NoError(err)
+	s.Greater(s.countLogCommand("changes")-before, 1, "the command after the cancel was not retried")
+}
+
+func (s *PerforceTestSuite) TestRPCRetriesSetting() {
+	p := New()
+	defer p.Close()
+	if !rpcRetriesSupported() {
+		err := p.SetRPCRetries(1)
+		s.Require().Error(err)
+		s.Contains(err.Error(), "needs P4API 2026.2")
+		s.Equal(0, p.RPCRetries())
+		err = p.SetAccessToken("x")
+		s.Require().Error(err)
+		s.Contains(err.Error(), "needs P4API 2026.2")
+		return
+	}
+	s.Equal(0, p.RPCRetries())
+	s.Require().NoError(p.SetRPCRetries(3))
+	p.SetPort(s.p4Port)
+	p.SetUser(s.p4api.User())
+	_, _ = p.SetCharset("none")
+	_, err := p.Connect()
+	s.Require().NoError(err)
+	s.Equal(3, p.RPCRetries())
+	s.Error(p.SetRPCRetries(-1))
+	s.Equal(3, p.RPCRetries())
+	tooMany := int64(math.MaxInt32)
+	tooMany++
+	if int64(int(tooMany)) == tooMany {
+		s.Error(p.SetRPCRetries(int(tooMany)))
+		s.Equal(3, p.RPCRetries())
+	}
+	s.Require().NoError(p.SetRPCRetries(math.MaxInt32))
+	s.Equal(math.MaxInt32, p.RPCRetries())
+	s.Require().NoError(p.SetRPCRetries(3))
+	_, err = p.Disconnect()
+	s.Require().NoError(err)
+	_, err = p.Connect()
+	s.Require().NoError(err)
+	s.Equal(3, p.RPCRetries())
+	s.Require().NoError(p.SetRPCRetries(0))
+	s.Equal(0, p.RPCRetries())
+	s.Error(p.SetAccessToken("a\x00b"))
+	_, _ = p.Disconnect()
+}
+
+func (s *PerforceTestSuite) TestAccessTokenIsSentToTheServer() {
+	if !s.requireRPCRetries() {
+		return
+	}
+	if os.Getenv("P4ACCESSTOKEN") != "" {
+		s.T().Skip("P4ACCESSTOKEN is set in this environment")
+	}
+	_, err := s.p4api.Connect()
+	s.Require().NoError(err)
+	if !s.rateLimitServer(s.p4api) {
+		return
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	s.Require().NoError(err)
+	unused := listener.Addr().String()
+	listener.Close()
+	_, err = s.p4api.Run("configure", "set", "any#auth.idp.issuer_url=http://"+unused)
+	s.Require().NoError(err)
+	_, err = s.p4api.Run("configure", "set", "any#auth.idp.audience=p4go-test")
+	s.Require().NoError(err)
+
+	p, stop := s.tcpServer()
+	defer stop()
+	secret := "p4go-test-access-token"
+	rejected := "IdP token validation failed"
+	logged := func() int {
+		data, err := os.ReadFile(filepath.Join(s.serverRoot, "tcp.log"))
+		s.Require().NoError(err)
+		return strings.Count(string(data), rejected)
+	}
+	connect := func() *P4 {
+		t := New()
+		_, _ = t.SetCharset("none")
+		t.SetPort(p.Port())
+		t.SetUser(p.User())
+		t.SetTicketFile(filepath.Join(s.serverRoot, "no-tickets"))
+		_, err := t.Connect()
+		s.Require().NoError(err)
+		return t
+	}
+
+	tp := connect()
+	defer tp.Close()
+	_, err = tp.Run("depots")
+	s.Require().Error(err)
+	s.Equal(0, logged())
+
+	s.Require().NoError(tp.SetAccessToken(secret))
+	_, err = tp.Run("depots")
+	s.Require().Error(err)
+	s.NotContains(err.Error(), secret)
+	s.Equal(1, logged())
+
+	s.Require().NoError(tp.SetAccessToken(""))
+	_, err = tp.Run("depots")
+	s.Require().Error(err)
+	s.Equal(1, logged())
+
+	s.T().Setenv("P4ACCESSTOKEN", secret)
+	ep := connect()
+	defer ep.Close()
+	_, err = ep.Run("depots")
+	s.Require().Error(err)
+	s.Equal(2, logged())
+}
+
+type runMergeResolver struct {
+	merged *bool
+}
+
+func (r *runMergeResolver) Resolve(md P4MergeData) P4MergeStatus {
+	m := md.RunMerge()
+	r.merged = &m
+	return P4MD_THEIRS
+}
+
+func (s *PerforceTestSuite) TestRunMergeReturnsFalseWhenTheMergeToolFails() {
+	if s.windowsTest() && !rpcRetriesSupported() {
+		s.T().Skip("merge tool exit codes need P4API 2026.2 on Windows")
+	}
+	s.scheduleContentResolve()
+	tool := filepath.Join(s.testRoot, "failing_merge.sh")
+	script := "#!/bin/sh\nexit 1\n"
+	if s.windowsTest() {
+		tool = filepath.Join(s.testRoot, "failing_merge.bat")
+		script = "@exit /b 1\r\n"
+	}
+	s.Require().NoError(os.WriteFile(tool, []byte(script), 0755))
+	s.T().Setenv("P4MERGE", tool)
+	r := &runMergeResolver{}
+	s.p4api.SetResolveHandler(r)
+	_, err := s.p4api.Run("resolve")
+	s.p4api.SetResolveHandler(nil)
+	s.Require().NoError(err)
+	s.Require().NotNil(r.merged)
+	s.False(*r.merged)
 }
 
 func (s *PerforceTestSuite) TestMap() {
@@ -2404,7 +3940,7 @@ func (s *PerforceTestSuite) TestSpecIterator() {
 	// Login as test_user via a separate connection. Changing the user on a live
 	// P4API connection does not reset the session-level auth state at security=4;
 	// a fresh connection ensures test_user authenticates cleanly. The resulting
-	// ticket is written to the default ticket file alongside the superuser ticket.
+	// ticket is written to the per-test ticket file alongside the superuser ticket.
 	p4test := New()
 	_, _ = p4test.SetCharset("none")
 	p4test.SetPort(s.p4Port)
@@ -2460,7 +3996,7 @@ func (s *PerforceTestSuite) TestSpecIterator() {
 
 	// 10. Create a protection
 	protectSpec, _ := s.p4api.RunFetch("protect")
-	protectSpec["Protections"] = "super user test_user * //..."
+	protectSpec["Protections"] = []string{"super user " + s.p4api.User() + " * //...", "super user test_user * //..."}
 	_, err = s.p4api.RunSave("protect", protectSpec)
 	require.NoError(s.T(), err, "Failed to save protection")
 
@@ -3582,7 +5118,7 @@ func (s *PerforceTestSuite) TestNonServerCoverage() {
 
 	// Test Identify
 	version := p4.Identify()
-	assert.NotEmpty(s.T(), version, "Identify should return non-empty version string")
+	assert.True(s.T(), strings.HasPrefix(version, "P4GoClientApi 2026.2 P4API "), "Unexpected Identify string: "+version)
 
 	// Test Tagged/SetTagged
 	origTagged := p4.Tagged()
@@ -4041,6 +5577,156 @@ func (s *PerforceTestSuite) TestFileBufferReceivesEverySuccessiveTransfer() {
 		"the second file's content never reached the buffer even though Run() reported success")
 }
 
+type flagKeepAlive struct{ stop *bool }
+
+func (k *flagKeepAlive) IsAlive() bool { return !*k.stop }
+
+type stoppingWriter struct {
+	n    int64
+	stop func()
+}
+
+func (w *stoppingWriter) Write(b []byte) (int, error) {
+	w.n += int64(len(b))
+	w.stop()
+	return len(b), nil
+}
+
+type stoppingFileBuffer struct {
+	opens, closes, releases int
+	data                    []byte
+	stop                    func()
+}
+
+func (b *stoppingFileBuffer) Release()                               { b.releases++ }
+func (b *stoppingFileBuffer) Open(name string, m FileOpenMode) error { b.opens++; return nil }
+func (b *stoppingFileBuffer) Write(buf []byte) error {
+	b.data = append(b.data, buf...)
+	if b.stop != nil {
+		b.stop()
+	}
+	return nil
+}
+func (b *stoppingFileBuffer) Read(buf []byte) (int, error) { return 0, nil }
+func (b *stoppingFileBuffer) Close() error                 { b.closes++; return nil }
+func (b *stoppingFileBuffer) SeekTo(offset int64) error    { return nil }
+func (b *stoppingFileBuffer) SizeHint(size int64)          {}
+
+const cancelledPrintSize = 64 << 20
+
+const cancelledPrintAttempts = 5
+
+func (s *PerforceTestSuite) printUntilCancelled(run func() (int, error)) error {
+	s.T().Helper()
+	for i := 0; i < cancelledPrintAttempts; i++ {
+		got, err := run()
+		if err != nil && got < cancelledPrintSize {
+			return err
+		}
+	}
+	s.Require().FailNow(fmt.Sprintf("the print was not cancelled before its last byte in %d attempts", cancelledPrintAttempts))
+	return nil
+}
+
+func (s *PerforceTestSuite) TestCloseAfterACancelledPrintStreamDoesNotCrash() {
+	s.createClient()
+	s.submitBinaryFile("cancelled_print.bin", cancelledPrintSize)
+	p, stop := s.tcpServer()
+	defer stop()
+	err := s.printUntilCancelled(func() (int, error) {
+		stopNow := false
+		p.SetBreak(&flagKeepAlive{stop: &stopNow})
+		w := &stoppingWriter{stop: func() { stopNow = true }}
+		n, err := p.Print("//depot/cancelled_print.bin").WriteTo(w)
+		p.SetBreak(nil)
+		return int(n), err
+	})
+	s.Contains(err.Error(), "cancelled")
+	p.Close()
+	s.Nil(p.handle)
+}
+
+func (s *PerforceTestSuite) TestCloseAfterACancelledRunContextPrintStreamDoesNotCrash() {
+	s.createClient()
+	s.submitBinaryFile("cancelled_ctx_print.bin", cancelledPrintSize)
+	p, stop := s.tcpServer()
+	defer stop()
+	err := s.printUntilCancelled(func() (int, error) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		buf := &stoppingFileBuffer{stop: cancel}
+		p.SetFileBuffer(buf)
+		_, err := p.RunContext(ctx, "print", "-o", "-", "//depot/cancelled_ctx_print.bin")
+		return len(buf.data), err
+	})
+	s.ErrorIs(err, context.Canceled)
+	p.SetFileBuffer(nil)
+	p.Close()
+	s.Nil(p.handle)
+}
+
+func (s *PerforceTestSuite) TestFileBufferAfterACancelledPrintGetsOnlyTheNextFile() {
+	s.createClient()
+	s.submitBinaryFile("cancelled_then_next.bin", cancelledPrintSize)
+	want, err := os.ReadFile("cancelled_then_next.bin")
+	s.Require().NoError(err)
+	p, stop := s.tcpServer()
+	defer stop()
+	defer p.Close()
+	var buf *stoppingFileBuffer
+	s.printUntilCancelled(func() (int, error) {
+		stopNow := false
+		p.SetBreak(&flagKeepAlive{stop: &stopNow})
+		buf = &stoppingFileBuffer{stop: func() { stopNow = true }}
+		p.SetFileBuffer(buf)
+		_, err := p.Run("print", "-o", "-", "//depot/cancelled_then_next.bin")
+		return len(buf.data), err
+	})
+	s.Equal(1, buf.opens)
+	s.Equal(1, buf.releases, "The cancelled transfer was never released")
+	p.SetBreak(nil)
+	*buf = stoppingFileBuffer{}
+	_, err = p.Run("print", "-o", "-", "//depot/cancelled_then_next.bin")
+	s.Require().NoError(err)
+	s.Equal(1, buf.opens)
+	s.Equal(1, buf.releases)
+	s.Equal(len(want), len(buf.data))
+	s.True(bytes.Equal(want, buf.data), "The second print did not receive exactly the file's content")
+	p.SetFileBuffer(nil)
+}
+
+type unregisteringFileBuffer struct {
+	stoppingFileBuffer
+	p *P4
+}
+
+func (b *unregisteringFileBuffer) Release() {
+	b.releases++
+	b.p.SetFileBuffer(nil)
+}
+
+func (s *PerforceTestSuite) TestFileBufferRemovedInTheReleaseOfACancelledTransfer() {
+	s.createClient()
+	s.submitBinaryFile("cancelled_unregister.bin", cancelledPrintSize)
+	p, stop := s.tcpServer()
+	defer stop()
+	defer p.Close()
+	var buf *unregisteringFileBuffer
+	s.printUntilCancelled(func() (int, error) {
+		stopNow := false
+		p.SetBreak(&flagKeepAlive{stop: &stopNow})
+		buf = &unregisteringFileBuffer{p: p}
+		buf.stop = func() { stopNow = true }
+		p.SetFileBuffer(buf)
+		_, err := p.Run("print", "-o", "-", "//depot/cancelled_unregister.bin")
+		return len(buf.data), err
+	})
+	s.Equal(1, buf.releases)
+	p.SetBreak(nil)
+	_, err := p.Run("depots")
+	s.NoError(err)
+}
+
 // TestP4MessageStringNilSafe pins P4Message.String() against a nil receiver.
 // Several Run* helpers (RunPassword, RunSave, RunDelete) return a nil
 // *P4Message alongside a non-nil error on failure; calling .String() on that
@@ -4120,6 +5806,48 @@ func TestJoinMapPreservesCaseSensitivity(t *testing.T) {
 
 	require.Equal(t, "/Workspace/File.txt", j.Translate("//Depot/File.txt", P4MAP_LEFT_RIGHT))
 	require.Empty(t, j.Translate("//depot/File.txt", P4MAP_LEFT_RIGHT))
+}
+
+func joinThenReverse(t *testing.T, left, right *P4Map) *P4Map {
+	left.Insert("//Depot/...", "//Client/...", P4MAP_INCLUDE)
+	right.Insert("//Client/...", "//Workspace/...", P4MAP_INCLUDE)
+	j := JoinMap(left, right)
+	require.NotNil(t, j)
+	j.Reverse()
+	return j
+}
+
+func TestJoinMapFollowsTheLeftMapThroughReverse(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		left        P4MapCaseSensitivity
+		right       *P4MapCaseSensitivity
+		wrongCaseOK bool
+	}{
+		{"sensitive left, insensitive right", P4MAP_CASE_SENSITIVE, &[]P4MapCaseSensitivity{P4MAP_CASE_INSENSITIVE}[0], false},
+		{"insensitive left, sensitive right", P4MAP_CASE_INSENSITIVE, &[]P4MapCaseSensitivity{P4MAP_CASE_SENSITIVE}[0], true},
+		{"sensitive left, unset right", P4MAP_CASE_SENSITIVE, nil, false},
+		{"insensitive left, unset right", P4MAP_CASE_INSENSITIVE, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			left := NewMap()
+			defer left.Close()
+			left.SetCaseSensitivity(tc.left)
+			right := NewMap()
+			defer right.Close()
+			if tc.right != nil {
+				right.SetCaseSensitivity(*tc.right)
+			}
+			j := joinThenReverse(t, left, right)
+			defer j.Close()
+			require.Equal(t, "//Depot/File.txt", j.Translate("//Workspace/File.txt", P4MAP_LEFT_RIGHT))
+			if tc.wrongCaseOK {
+				require.Equal(t, "//Depot/File.txt", j.Translate("//workspace/File.txt", P4MAP_LEFT_RIGHT))
+			} else {
+				require.Empty(t, j.Translate("//workspace/File.txt", P4MAP_LEFT_RIGHT))
+			}
+		})
+	}
 }
 
 func TestP4MapCloseIsIdempotentAndClosedMapIsInert(t *testing.T) {

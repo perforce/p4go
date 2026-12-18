@@ -120,6 +120,8 @@ class P4GoClientApi
 
     const StrPtr& GetPassword() { return client.GetPassword(); }
 
+    const StrPtr& GetPassword2() { return client.GetPassword2(); }
+
     const StrPtr& GetPort() { return client.GetPort(); }
 
     const StrPtr& GetProg() { return prog; }
@@ -209,7 +211,21 @@ class P4GoClientApi
     P4GoHandler* GetHandler() { return ui.GetHandler(); }
 
     //	Progress API support
-    void SetProgress( P4GoProgress* progress ) { ui.SetProgress( progress ); }
+    void SetProgress( P4GoProgress* progress )
+    {
+        ui.SetProgress( progress );
+        UpdateBreak();
+    }
+
+    void Abort() { ui.Abort(); }
+
+    int IsRunning() { return depth; }
+
+    int ListSpecFields( const char* type, StrBuf& out ) { return specMgr.ListFields( type, out ); }
+
+    int SetRPCRetries( int n );
+    int GetRPCRetries() { return rpcRetries; }
+    int SetAccessToken( const char* t );
 
     P4GoProgress* GetProgress() { return ui.GetProgress(); }
 
@@ -282,7 +298,7 @@ class P4GoClientApi
     void UpdateBreak()
     {
         if( IsConnected() )
-            client.SetBreak( ui.GetHandler() || ui.GetKeepAlive() ? &ui : 0 );
+            client.SetBreak( ui.GetHandler() || ui.GetKeepAlive() || ui.GetProgress() ? &ui : 0 );
     }
 
     void SetCmdRun() { flags |= S_CMDRUN; }
@@ -331,6 +347,8 @@ class P4GoClientApi
     StrBuf ticketFile;
     StrBuf trustFile;
     int depth;
+    int rpcRetries;
+    StrBuf accessToken;
     int debug;
     int exceptionLevel;
     int apiLevel;

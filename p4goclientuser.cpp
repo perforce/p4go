@@ -34,6 +34,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <p4/strtable.h>
 #include <p4/strarray.h>
 #include <p4/spec.h>
+#include <p4/msgrpc.h>
 #include "p4gomergedata.h"
 #include "p4gospecmgr.h"
 #include "p4goresult.h"
@@ -286,12 +287,82 @@ P4GoFileSysBuffer::SizeHint( offL_t size )
     cbFbSizeHint( this, size );
 }
 
+P4GoFileSysProxy::P4GoFileSysProxy( P4GoClientUser* o, P4GoFileSysBuffer* t )
+  : owner( o )
+  , target( t )
+{
+}
+
+P4GoFileSysBuffer*
+P4GoFileSysProxy::Detach()
+{
+    P4GoFileSysBuffer* t = target;
+    owner = 0;
+    target = 0;
+    return t;
+}
+
+void
+P4GoFileSysProxy::Release()
+{
+    if( target )
+        target->Release();
+    if( owner )
+        owner->FileProxyReleased( this );
+    delete this;
+}
+
+void
+P4GoFileSysProxy::Open( StrPtr *path, FileOpenMode mode, Error *e )
+{
+    if( target )
+        target->Open( path, mode, e );
+}
+
+void
+P4GoFileSysProxy::Write( const char *buf, int len, Error *e )
+{
+    if( target )
+        target->Write( buf, len, e );
+}
+
+int
+P4GoFileSysProxy::Read( char *buf, int len, Error *e )
+{
+    return target ? target->Read( buf, len, e ) : 0;
+}
+
+void
+P4GoFileSysProxy::Close( Error *e )
+{
+    if( target )
+        target->Close( e );
+}
+
+void
+P4GoFileSysProxy::Seek( offL_t offset, Error* e )
+{
+    if( target )
+        target->Seek( offset, e );
+}
+
+void
+P4GoFileSysProxy::SizeHint( offL_t size )
+{
+    if( target )
+        target->SizeHint( size );
+}
+
 P4GoClientUser::P4GoClientUser( P4GoSpecMgr* s )
 {
     specMgr = s;
     debug = 0;
     apiLevel = atoi( P4Tag::l_client );
     input = new StrArray();
+    runInput = new StrArray();
+    clientApi = 0;
+    retryRun = false;
+    attemptRefused = false;
     handler = 0;
     resolveHandler = 0;
     progress = 0;
@@ -305,7 +376,53 @@ P4GoClientUser::P4GoClientUser( P4GoSpecMgr* s )
 
 P4GoClientUser::~P4GoClientUser()
 {
+    DetachFileProxies();
+    ClearHeldErrors( attemptErrors );
+    ClearHeldErrors( finishedAttemptErrors );
     delete input;
+    delete runInput;
+}
+
+void
+P4GoClientUser::ClearHeldErrors( VarArray& held )
+{
+    for( int i = 0; i < held.Count(); i++ )
+        delete (Error*)held.Get( i );
+    held.Clear();
+}
+
+void
+P4GoClientUser::StartRun( bool retries )
+{
+    ClearHeldErrors( attemptErrors );
+    ClearHeldErrors( finishedAttemptErrors );
+    attemptRefused = false;
+    retryRun = retries;
+    runInput->Clear();
+    if( retryRun )
+        runInput->Copy( input );
+}
+
+void
+P4GoClientUser::EndRun()
+{
+    DetachFileProxies( true );
+
+    if( !retryRun )
+        return;
+
+    retryRun = false;
+
+    for( int i = 0; i < finishedAttemptErrors.Count(); i++ )
+        ReportMessage( (Error*)finishedAttemptErrors.Get( i ) );
+    for( int i = 0; i < attemptErrors.Count(); i++ )
+        ReportMessage( (Error*)attemptErrors.Get( i ) );
+
+    ClearHeldErrors( finishedAttemptErrors );
+    ClearHeldErrors( attemptErrors );
+
+    input->Clear();
+    runInput->Clear();
 }
 
 void
@@ -329,6 +446,22 @@ void
 P4GoClientUser::Finished()
 {
     // Reset input coz we should be done with it now.
+    if( retryRun ) {
+        ClearHeldErrors( finishedAttemptErrors );
+        for( int i = 0; i < attemptErrors.Count(); i++ )
+            finishedAttemptErrors.Put( attemptErrors.Get( i ) );
+        attemptErrors.Clear();
+
+        if( clientApi && ( !alive || ( !attemptRefused && clientApi->Dropped() ) ) )
+            P4GoRPCRetries<P4GoHasRPCRetries<ClientApi>::value>::Apply( *clientApi, 0 );
+
+        if( attemptRefused ) {
+            attemptRefused = false;
+            input->Copy( runInput );
+            return;
+        }
+    }
+
     if( P4GODB_CALLS && input->Count() )
         fprintf( stderr, "[P4] Cleaning up saved input\n" );
 
@@ -455,6 +588,21 @@ P4GoClientUser::ProcessOutput( P4GoSpecData* data )
 
 void
 P4GoClientUser::ProcessMessage( Error* e )
+{
+    const ErrorId* rateLimit = P4GoRateLimit<P4GoHasRateLimit<MsgRpc>::value>::Id<MsgRpc>();
+    if( retryRun && rateLimit && ( attemptRefused || e->CheckIds( *rateLimit ) ) ) {
+        Error* held = new Error;
+        *held = *e;
+        attemptErrors.Put( held );
+        attemptRefused = true;
+        return;
+    }
+
+    ReportMessage( e );
+}
+
+void
+P4GoClientUser::ReportMessage( Error* e )
 {
     if( this->handler ) {
         if( CallOutputMethod( e ) )
@@ -723,7 +871,12 @@ P4GoClientUser::File( FileSysType type )
     if( P4GODB_CALLS )
         fprintf( stderr, "[P4] File()\n" );
 
-    return FileSys::Create( type, fileBuffer );
+    if( !fileBuffer )
+        return FileSys::Create( type );
+
+    P4GoFileSysProxy* proxy = new P4GoFileSysProxy( this, fileBuffer );
+    fileProxies.Put( proxy );
+    return FileSys::Create( type, proxy );
 }
 
 /*
@@ -806,6 +959,28 @@ P4GoClientUser::Prompt( Error* err, StrBuf& rsp, int noEcho, Error* e )
  */
 
 int
+P4GoClientUser::CheckResolveReply( int reply )
+{
+    if( reply >= CMS_QUIT && reply <= CMS_YOURS )
+        return reply;
+
+    StrBuf msg;
+    msg << "[P4::Resolve] Illegal response : '" << reply << "', skipping resolve";
+
+    ErrorId id;
+    id.code = ErrorOf( 0, 0, E_WARN, 0, 0 );
+    id.fmt = "%msg%";
+
+    StrBufDict dict;
+    dict.SetVar( "msg", msg );
+
+    Error e;
+    e.Set( id, &dict );
+    ProcessMessage( &e );
+    return CMS_QUIT;
+}
+
+int
 P4GoClientUser::Resolve( ClientMerge* m, Error* e )
 {
     if( P4GODB_CALLS )
@@ -818,7 +993,7 @@ P4GoClientUser::Resolve( ClientMerge* m, Error* e )
         return m->Resolve( e );
 
     P4GoMergeData md( this, m, 0 );
-    return resolveHandler->Resolve( &md );
+    return CheckResolveReply( resolveHandler->Resolve( &md ) );
 }
 
 int
@@ -834,7 +1009,7 @@ P4GoClientUser::Resolve( ClientResolveA* m, int preview, Error* e )
         return m->Resolve( 0, e );
 
     P4GoMergeData md( this, m, 0 );
-    return resolveHandler->Resolve( &md );
+    return CheckResolveReply( resolveHandler->Resolve( &md ) );
 }
 
 /*
@@ -968,5 +1143,33 @@ P4GoClientUser::SetFileBuffer( P4GoFileSysBuffer* b )
 {
     if( P4GODB_CALLS )
         fprintf( stderr, "[P4] SetFileBuffer()\n" );
+    DetachFileProxies();
     fileBuffer = b;
+}
+
+void
+P4GoClientUser::FileProxyReleased( P4GoFileSysProxy* proxy )
+{
+    for( int i = 0; i < fileProxies.Count(); i++ )
+    {
+        if( fileProxies.Get( i ) == proxy )
+        {
+            fileProxies.Remove( i );
+            return;
+        }
+    }
+}
+
+void
+P4GoClientUser::DetachFileProxies( bool release )
+{
+    while( fileProxies.Count() )
+    {
+        int last = fileProxies.Count() - 1;
+        P4GoFileSysProxy* proxy = (P4GoFileSysProxy*)fileProxies.Get( last );
+        fileProxies.Remove( last );
+        P4GoFileSysBuffer* target = proxy->Detach();
+        if( release && target )
+            target->Release();
+    }
 }

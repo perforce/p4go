@@ -105,6 +105,13 @@ extern "C"
     void SetLanguage( P4GoClientApi* api, char* language );
     const char* GetP4ConfigFile( P4GoClientApi* api );
     const char* GetPassword( P4GoClientApi* api );
+    const char* GetPassword2( P4GoClientApi* api );
+    void AbortCommand( P4GoClientApi* api );
+    int CommandRunning( P4GoClientApi* api );
+    char* SpecListFields( P4GoClientApi* api, char* type );
+    int SetRPCRetries( P4GoClientApi* api, int n );
+    int GetRPCRetries( P4GoClientApi* api );
+    int SetAccessToken( P4GoClientApi* api, char* token );
     void SetPassword( P4GoClientApi* api, char* password );
     const char* GetPort( P4GoClientApi* api );
     void SetPort( P4GoClientApi* api, char* port );

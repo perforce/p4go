@@ -35,14 +35,14 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "p4gospecdata.h"
 
 //
-// Generated specdata struct. See //builds/p24.2/p4-bin/bin.noarch/specstr.raw
+// Generated specdata struct. See //builds/r26.2/p4-bin/bin.noarch/specstr.raw
 //
 struct specdata
 {
     const char* type;
     const char* spec;
 } speclist[] = {
- 
+
     {
 	"branch",
 	"Branch;code:301;rq;ro;fmt:L;len:32;;"
@@ -122,6 +122,9 @@ struct specdata
 	"MaxLockTime;code:407;type:word;len:12;;"
 	"MaxOpenFiles;code:413;type:word;len:12;;"
 	"MaxMemory;code:NNN;type:word;len:12;;"
+	"MaxCost;code:NNN;type:word;len:12;;"
+	"CostThreshold;code:NNN;type:word;len:12;;"
+	"MaxCommands;code:NNN;type:word;len:12;;"
 	"Timeout;code:406;type:word;len:12;;"
 	"IdleTimeout;code:NNN;type:word;len:12;;"
 	"PasswordTimeout;code:409;type:word;len:12;;"
@@ -317,7 +320,7 @@ struct specdata
 	"JobView;code:656;type:line;len:64;;"
 	"Password;code:657;len:32;;"
 	"AuthMethod;code:662;fmt:L;len:10;val:"
-	"perforce/perforce+2fa/ldap/ldap+2fa;;"
+	"perforce/perforce+2fa/ldap/ldap+2fa/idp;;"
 	"Reviews;code:658;type:wlist;len:64;;"
     },
     { 0, 0}
@@ -370,6 +373,26 @@ int
 P4GoSpecMgr::HaveSpecDef( const char* type )
 {
     return specs->GetVar( type ) != 0;
+}
+
+int
+P4GoSpecMgr::ListFields( const char* type, StrBuf& out )
+{
+    StrPtr* specDef = specs->GetVar( type );
+    if( !specDef )
+        return 0;
+
+    Error e;
+    Spec s( specDef->Text(), "", &e );
+    if( e.Test() )
+        return 0;
+
+    out.Clear();
+    for( int i = 0; i < s.Count(); i++ ) {
+        SpecElem* se = s.Get( i );
+        out << se->tag << "\t" << ( se->IsList() ? "1" : "0" ) << "\n";
+    }
+    return 1;
 }
 
 //

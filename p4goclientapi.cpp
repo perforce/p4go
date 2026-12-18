@@ -51,6 +51,7 @@ P4GoClientApi::P4GoClientApi()
     maxResults = 0;
     maxScanRows = 0;
     maxLockTime = 0;
+    rpcRetries = 0;
     InitFlags();
     apiLevel = atoi( P4Tag::l_client );
     enviro = new Enviro;
@@ -58,6 +59,7 @@ P4GoClientApi::P4GoClientApi()
 
     client.SetProtocol( "specstring", "" );
     client.SetBreak( &ui );
+    ui.SetClientApi( &client );
 
     //
     // Load any P4CONFIG file
@@ -273,10 +275,31 @@ P4GoClientApi::SetEnv( const char* var, const char* val, Error* e )
 //
 
 int
+P4GoClientApi::SetRPCRetries( int n )
+{
+    if( !P4GoHasRPCRetries<ClientApi>::value )
+        return 0;
+    rpcRetries = n;
+    return 1;
+}
+
+int
+P4GoClientApi::SetAccessToken( const char* t )
+{
+    accessToken.Set( t );
+    return P4GoAccessToken<P4GoHasAccessToken<ClientApi>::value>::Apply( client, &accessToken ) ? 1 : 0;
+}
+
+int
 P4GoClientApi::Connect( Error* e )
 {
     if( debug > 0 )
         fprintf( stderr, "[P4] Connecting to Perforce\n" );
+
+    if( depth ) {
+        e->Set( E_FAILED, "P4#connect - Can't connect while a command is running." );
+        return 0;
+    }
 
     if( IsConnected() ) {
         e->Set(E_WARN, "P4#connect - Perforce client already connected!" );
@@ -315,6 +338,11 @@ P4GoClientApi::Disconnect( Error* e )
     if( debug > 0 )
         fprintf( stderr, "[P4] Disconnect\n" );
 
+    if( depth ) {
+        e->Set( E_FAILED, "P4#disconnect - Can't disconnect while a command is running." );
+        return 0;
+    }
+
     if( !IsConnected()) {
         e->Set(E_WARN,  "P4#disconnect - not connected" );
         return 1;
@@ -340,7 +368,7 @@ P4GoClientApi::Connected()
 {
     if( IsConnected() && !client.Dropped() )
         return 1;
-    else if( IsConnected() )
+    else if( IsConnected() && !depth )
     {
         Error e;
         Disconnect( &e );
@@ -476,7 +504,10 @@ P4GoClientApi::Run( const char* cmd, int argc, char* const* argv, Error* e )
     ui.SetCommand( cmd );
 
     depth++;
+    P4GoRPCRetries<P4GoHasRPCRetries<ClientApi>::value>::Apply( client, rpcRetries );
+    ui.StartRun( rpcRetries > 0 );
     RunCmd( cmd, &ui, argc, argv );
+    ui.EndRun();
     depth--;
 
     if( client.Dropped() && !ui.IsAlive() ) {

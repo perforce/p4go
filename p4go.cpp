@@ -44,7 +44,7 @@ const char*
 P4Identify( P4GoClientApi* api )
 {
     StrBuf s( "P4GoClientApi " );
-    s << "2026.1"; // ToDo: Drive this off the cgo args?
+    s << "2026.2"; // ToDo: Drive this off the cgo args?
     s << " P4API " << api->GetBuild();
     char* ret = (char*)malloc( s.Length() + 1 );
     strcpy( ret, s.Text() );
@@ -381,6 +381,54 @@ const char*
 GetPassword( P4GoClientApi* api )
 {
     return api->GetPassword().Text();
+}
+
+const char*
+GetPassword2( P4GoClientApi* api )
+{
+    return api->GetPassword2().Text();
+}
+
+void
+AbortCommand( P4GoClientApi* api )
+{
+    api->Abort();
+}
+
+int
+CommandRunning( P4GoClientApi* api )
+{
+    return api->IsRunning();
+}
+
+char*
+SpecListFields( P4GoClientApi* api, char* type )
+{
+    StrBuf b;
+    if( !api->ListSpecFields( type, b ) )
+        return 0;
+    char* ret = (char*)malloc( b.Length() + 1 );
+    memcpy( ret, b.Text(), b.Length() );
+    ret[ b.Length() ] = '\0';
+    return ret;
+}
+
+int
+SetRPCRetries( P4GoClientApi* api, int n )
+{
+    return api->SetRPCRetries( n );
+}
+
+int
+GetRPCRetries( P4GoClientApi* api )
+{
+    return api->GetRPCRetries();
+}
+
+int
+SetAccessToken( P4GoClientApi* api, char* token )
+{
+    return api->SetAccessToken( token );
 }
 
 void
